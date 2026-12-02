@@ -62,7 +62,6 @@ export function errorText(err: unknown): string {
     if (typeof en === "string" && en.trim().length > 0) { revertReason = en; return true; }
     return false;
   });
-  if (revertReason) return revertReason;
   let found = "";
   walkCauses(err, (cur) => {
     const e = cur as { message?: unknown; shortMessage?: unknown; details?: unknown; reason?: unknown };
@@ -74,6 +73,11 @@ export function errorText(err: unknown): string {
     }
     return false;
   });
+  // Alasan revert hanya didahulukan kalau error-nya memang
+  // revert — untuk error eksekusi lain (insufficient funds,
+  // nonce) metaMessages bisa berisi boilerplate yang menaungi
+  // pesan aslinya (bug hunt 2026-12-02).
+  if (revertReason && /revert/i.test(found)) return revertReason;
   return found;
 }
 

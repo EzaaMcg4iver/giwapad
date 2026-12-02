@@ -70,7 +70,7 @@ import {
 import { friendlyErrorMessage, errorText } from "./errors";
 import { formatDisplayNumber } from "./format";
 import { ICON_COPY, ICON_EXTERNAL_LINK, ICON_SEARCH } from "./icons";
-import { initTheme, toggleTheme } from "./theme";
+import { applyTheme, initTheme, readSavedTheme, THEME_STORAGE_KEY, toggleTheme } from "./theme";
 import {
   buildChartSvg,
   buildCandles,
@@ -187,6 +187,9 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
   if (pending) return pending;
   const task = (async (): Promise<string | null> => {
     let url: string | null = null;
+    // definitif = metadata berhasil dibaca (atau memang tidak
+    // ada URI): hasil null-nya permanen, bukan transien.
+    let definitive = false;
     try {
       const uri = (l.metadataURI || "").trim();
       if (uri) {
@@ -198,6 +201,7 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
         // tanpa batas (bug hunt 2026-12-02).
         let meta: { image?: unknown } | null = null;
         if (uri.startsWith("data:")) {
+          definitive = true;
           try {
             const comma = uri.indexOf(",");
             const header = uri.slice(0, comma);
@@ -217,6 +221,7 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
             try {
               const res = await fetch(jsonUrl, { signal: ctrl.signal });
               if (res.ok) {
+                definitive = true;
                 const text = await res.text();
                 if (text.length <= 512 * 1024) {
                   meta = JSON.parse(text) as { image?: unknown };
@@ -236,11 +241,18 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
       }
     } catch { /* no image — monogram fallback */ }
     // Kegagalan transien (offline/timeout/gateway down) tidak
-    // boleh jadi monogram permanen: hasil null hanya di-cache
-    // 5 menit, gambar yang ketemu di-cache seumur sesi
-    // (bug hunt 2026-12-02).
+    // boleh jadi monogram permanen: hasil null transien hanya
+    // di-cache 5 menit; null definitif (metadata terbaca,
+    // memang tanpa gambar) di-cache seumur sesi supaya tidak
+    // refetch tiap 5 menit (bug hunt 2026-12-02).
     if (url !== null) imageCache.set(key, url);
+    else if (definitive) imageCache.set(key, null);
     else imageNullAt.set(key, Date.now());
+    while (imageCache.size > 200) {
+      const oldest = imageCache.keys().next().value;
+      if (oldest === undefined) break;
+      imageCache.delete(oldest);
+    }
     return url;
   })();
   imageInFlight.set(key, task);
@@ -258,7 +270,7 @@ function tokenTile(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement {
   void fetchTokenImage(l).then((url) => {
     if (!url) return;
     const img = document.createElement("img");
-    img.alt = l.meta?.symbol ?? "";
+    img.alt = "";
     img.className = "token-img";
     img.loading = "lazy";
     img.decoding = "async";
@@ -321,7 +333,7 @@ const state = {
   swapCurve: null as string | null,
   /** Swap page in wrap mode: ETH <-> WETH (1:1, no launch). Null = launch pair. */
   swapWrap: null as "wrap" | "unwrap" | null,
-  slippageBps: 100,
+  slippageBps: loadSlippageBps(),
   view: "discover" as "discover" | "create" | "detail" | "profile" | "swap" | "docs",
   // Cached non-zero token holdings, keyed by token address (lowercase).
   holdings: new Map<string, { balance: bigint; decimals: number; symbol: string }>(),
@@ -377,6 +389,17 @@ function renderRecent(): void {
 
 const LAUNCH_CACHE_KEY = "giwapad.launches.v1";
 
+function loadSlippageBps(): number {
+  try {
+    const v = Number(localStorage.getItem("giwapad.slippageBps"));
+    if (Number.isFinite(v) && v >= 10 && v <= 5000) return v;
+  } catch { /* abaikan */ }
+  return 100;
+}
+function saveSlippageBps(): void {
+  try { localStorage.setItem("giwapad.slippageBps", String(state.slippageBps)); } catch { /* non-fatal */ }
+}
+
 function loadLaunchCache(): { launches: Launch[]; scannedTo: bigint } {
   try {
     const raw = localStorage.getItem(LAUNCH_CACHE_KEY);
@@ -388,6 +411,8 @@ function loadLaunchCache(): { launches: Launch[]; scannedTo: bigint } {
     if (Array.isArray(parsed.launches)) {
       for (const l of parsed.launches) {
         try {
+          if (typeof l.token !== "string" || typeof l.curve !== "string" ||
+              !/^0x[0-9a-fA-F]{40}$/.test(l.token) || !/^0x[0-9a-fA-F]{40}$/.test(l.curve)) continue;
           launches.push({ ...l, configId: BigInt(l.configId), blockNumber: BigInt(l.blockNumber) });
         } catch { /* skip entri rusak */ }
       }
@@ -403,8 +428,16 @@ function loadLaunchCache(): { launches: Launch[]; scannedTo: bigint } {
 function saveLaunchCache(launches: Launch[], scannedTo: bigint): void {
   // Cap 300 entri terbaru: metadataURI penuh per launch bikin
   // quota localStorage cepat habis dan cache berhenti persist
-  // diam-diam (bug hunt 2026-12-02).
+  // diam-diam (bug hunt 2026-12-02). Kalau terpotong, scannedTo
+  // ditahan di blok entri tertua yang disimpan supaya launch
+  // yang terpotong ter-scan ulang sesudah reload, bukan hilang
+  // permanen.
   const capped = launches.slice(0, 300);
+  let effectiveScannedTo = scannedTo;
+  if (capped.length < launches.length && capped.length > 0) {
+    const oldest = capped[capped.length - 1].blockNumber;
+    if (oldest < effectiveScannedTo) effectiveScannedTo = oldest;
+  }
   try {
     // Hanya field Launch murni yang disimpan: meta/curveData
     // hasil enrich mengandung BigInt dan membuat JSON.stringify
@@ -422,7 +455,7 @@ function saveLaunchCache(launches: Launch[], scannedTo: bigint): void {
         blockNumber: l.blockNumber.toString(),
         txHash: l.txHash,
       })),
-      scannedTo: scannedTo.toString(),
+      scannedTo: effectiveScannedTo.toString(),
     }));
   } catch { /* storage full or unavailable — non-fatal */ }
 }
@@ -516,11 +549,15 @@ async function connectWallet(): Promise<void> {
 }
 
 async function refreshBalances(): Promise<void> {
-  if (!state.account) return;
+  const acct = state.account;
+  if (!acct) return;
   const [eth, weth] = await Promise.all([
-    getEthBalance(state.account),
-    getTokenBalance(WETH, state.account),
+    getEthBalance(acct),
+    getTokenBalance(WETH, acct),
   ]);
+  // Akun bisa ganti selama await: saldo akun lama tidak boleh
+  // menimpa akun baru (bug hunt 2026-12-02).
+  if (state.account !== acct) return;
   state.ethBalance = eth;
   state.wethBalance = weth;
 }
@@ -537,6 +574,7 @@ function disconnectWallet(): void {
   renderDiscover();
   if (state.view === "profile") void renderProfile();
   if (state.view === "detail" && state.detailCurve) void renderDetail(state.detailCurve);
+  if (state.view === "swap") renderSwapForm();
 }
 
 /** Close the wallet dropdown menu, if it is open. Safe to call anytime. */
@@ -640,15 +678,19 @@ function renderWallet(): void {
   box.appendChild(wrap);
 }
 
-async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }): Promise<Hash> {
-  if (!state.account) throw new Error("Connect a wallet first.");
+async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }, account?: Address): Promise<Hash> {
+  const from = account ?? state.account;
+  if (!from) throw new Error("Connect a wallet first.");
   // Chain dicek ulang saat kirim: user bisa pindah network di
   // wallet sesudah connect — tx GIWA (termasuk yang bawa value)
   // tidak boleh terkirim di chain lain (bug hunt 2026-12-02).
   await ensureGiwaChain();
   const wallet = getWalletClient();
   const hash = await wallet.sendTransaction({
-    account: state.account,
+    // Akun snapshot dari flow sign: ganti akun di tengah sign
+    // tidak boleh diam-diam mengirim plan akun lama dari akun
+    // baru (bug hunt 2026-12-02).
+    account: from,
     chain: undefined,
     to: tx.to,
     data: tx.data,
@@ -658,15 +700,14 @@ async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }): Promise<
 }
 
 async function waitReceipt(hash: Hash) {
+  let replacedReason: string | null = null;
   const receipt = await getPublicClient().waitForTransactionReceipt({
     hash,
     timeout: 600_000,
-    onReplaced: (replacement) => {
-      if (replacement.reason === "cancelled") {
-        throw new Error("Transaction was cancelled in the wallet.");
-      }
-    },
+    onReplaced: (replacement) => { replacedReason = replacement.reason; },
   });
+  if (replacedReason === "cancelled") throw new Error("Transaction was cancelled in the wallet.");
+  if (replacedReason === "replaced") throw new Error("Transaction was replaced by another transaction in the wallet — check the explorer before retrying.");
   // viem resolve juga untuk tx yang revert — tanpa cek status,
   // pool buy/sell/wrap yang revert dilaporkan "confirmed"
   // (bug hunt 2026-12-02).
@@ -781,6 +822,7 @@ function topByMcap(): EnrichedLaunch | null {
 
 function openDetail(l: EnrichedLaunch): void {
   state.detailCurve = l.curve;
+  detailFocusPending = true;
   showView("detail");
   void renderDetail(l.curve);
 }
@@ -1202,13 +1244,11 @@ function myLaunchesTable(mine: EnrichedLaunch[]): HTMLElement {
   for (const l of mine) {
     const tr = document.createElement("tr");
     tr.className = "missions-row";
-    tr.tabIndex = 0;
-    tr.setAttribute("role", "button");
+    // Tanpa role="button": merusak semantik tabel dan menggandakan
+    // tab stop dengan tombol Trade di baris yang sama — jalur
+    // keyboard adalah tombol Trade (bug hunt 2026-12-02).
     const open = () => openDetail(l);
     tr.onclick = open;
-    tr.onkeydown = (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
-    };
     const tokenCell = document.createElement("td");
     const tokenWrap = el("div", "table-token");
     tokenWrap.appendChild(tokenTile(l, "sm"));
@@ -1338,7 +1378,7 @@ let pollFlightLogRunning = false;
 
 /** Flight-log poll: catch launches created since the last refresh, then refresh 24h stats. */
 async function pollFlightLog(): Promise<void> {
-  if (state.view !== "discover" || pollFlightLogRunning) return;
+  if (state.view !== "discover" || pollFlightLogRunning || document.hidden) return;
   pollFlightLogRunning = true;
   try {
     await pollFlightLogInner();
@@ -1382,6 +1422,7 @@ async function pollFlightLogInner(): Promise<void> {
 }
 
 let enrichRunning = false;
+const enrichFailCount = new Map<string, number>();
 let discoverRenderTimer: ReturnType<typeof setTimeout> | null = null;
 function renderDiscoverDebounced(): void {
   if (discoverRenderTimer) return;
@@ -1415,7 +1456,9 @@ async function enrichLaunches(): Promise<void> {
     // Token yang gagal karena RPC transien (429 sesaat) dicoba
     // lagi terjadwal, bukan menunggu pemicu berikutnya
     // (bug hunt 2026-12-02).
-    if (state.launches.some((l) => l.loadError)) {
+    // Retry terjadwal dibatasi 5x per launch supaya token yang
+    // permanen gagal tidak membakar RPC selamanya.
+    if (state.launches.some((l) => l.loadError && (enrichFailCount.get(l.curve.toLowerCase()) ?? 0) < 5)) {
       setTimeout(() => void enrichLaunches(), 30_000);
     }
   }
@@ -1449,8 +1492,14 @@ async function enrichLaunchesInner(): Promise<void> {
         l.meta = meta;
         l.curveData = curveData;
         l.price = priceFromSqrtPrice(l.curveData.state.sqrtPrice, l.meta.decimals, 18);
+        // Sukses harus menghapus loadError, kalau tidak timer
+        // retry jalan selamanya (bug hunt 2026-12-02).
+        delete l.loadError;
+        enrichFailCount.delete(l.curve.toLowerCase());
       } catch (err) {
         l.loadError = friendlyErrorMessage(err);
+        const k = l.curve.toLowerCase();
+        enrichFailCount.set(k, (enrichFailCount.get(k) ?? 0) + 1);
       }
       renderDiscoverDebounced();
       refreshSwapLive();
@@ -1563,10 +1612,8 @@ function myLaunches(): EnrichedLaunch[] {
 }
 
 /** Read balanceOf for every known launch token (small batches); keep non-zero. */
-let holdingsFailed = false;
-
-async function loadHoldings(account: Address): Promise<void> {
-  holdingsFailed = false;
+async function loadHoldings(account: Address): Promise<boolean> {
+  let failed = false;
   const tokens = state.launches.map((l) => l.token);
   const fresh = new Map<string, { balance: bigint; decimals: number; symbol: string }>();
   const BATCH = 5;
@@ -1580,7 +1627,7 @@ async function loadHoldings(account: Address): Promise<void> {
       }
     }));
     for (const { token, bal } of results) {
-      if (bal === null) holdingsFailed = true;
+      if (bal === null) failed = true;
       if (bal !== null && bal > 0n) {
         fresh.set(token.toLowerCase(), { balance: bal, decimals: 18, symbol: shortAddr(token) });
       }
@@ -1599,9 +1646,10 @@ async function loadHoldings(account: Address): Promise<void> {
     }
   }
   // Akun bisa sudah ganti selama loading (bug hunt 2026-12-02).
-  if (state.account?.toLowerCase() !== account.toLowerCase()) return;
+  if (state.account?.toLowerCase() !== account.toLowerCase()) return failed;
   state.holdings = fresh;
   state.holdingsFor = account;
+  return failed;
 }
 
 async function renderProfile(): Promise<void> {
@@ -1727,12 +1775,12 @@ async function renderProfile(): Promise<void> {
 
   // Holdings.
   try {
-    await loadHoldings(account);
+    const holdingsIncomplete = await loadHoldings(account);
     if (!stillHere()) return;
     holdBox.innerHTML = "";
     // Sebagian saldo gagal dibaca: jangan diam-diam tidak
     // lengkap (bug hunt 2026-12-02).
-    if (holdingsFailed) {
+    if (holdingsIncomplete) {
       holdBox.appendChild(el("div", "warn", "Some token balances could not be loaded — this list may be incomplete."));
     }
     if (state.holdings.size === 0) {
@@ -1771,12 +1819,33 @@ async function renderProfile(): Promise<void> {
 // only wires it up.
 // ---------------------------------------------------------------------------
 
-let candleTimeframe: CandleTimeframe = "1m";
-let candleLog = false;
+function loadChartPrefs(): { tf: CandleTimeframe; log: boolean; mode: ChartMode; value: ChartValue } {
+  try {
+    const raw = localStorage.getItem("giwapad.chartPrefs");
+    if (raw) {
+      const p = JSON.parse(raw) as { tf?: string; log?: boolean; mode?: string; value?: string };
+      return {
+        tf: (CANDLE_TIMEFRAMES.some((t) => t.timeframe === p.tf) ? p.tf : "1m") as CandleTimeframe,
+        log: p.log === true,
+        mode: p.mode === "line" ? "line" : "candles",
+        value: p.value === "mcap" ? "mcap" : "price",
+      };
+    }
+  } catch { /* abaikan */ }
+  return { tf: "1m", log: false, mode: "candles", value: "price" };
+}
+function saveChartPrefs(): void {
+  try {
+    localStorage.setItem("giwapad.chartPrefs", JSON.stringify({ tf: candleTimeframe, log: candleLog, mode: chartMode, value: chartValue }));
+  } catch { /* non-fatal */ }
+}
+const _chartPrefs = loadChartPrefs();
+let candleTimeframe: CandleTimeframe = _chartPrefs.tf;
+let candleLog = _chartPrefs.log;
 type ChartMode = "candles" | "line";
-let chartMode: ChartMode = "candles";
+let chartMode: ChartMode = _chartPrefs.mode;
 type ChartValue = "price" | "mcap";
-let chartValue: ChartValue = "price";
+let chartValue: ChartValue = _chartPrefs.value;
 const chartCache = new Map<string, { at: number; data: ChartData }>();
 const chartInflight = new Map<string, Promise<ChartData>>();
 // Generasi cache: scan yang mulai sebelum invalidasi (trade)
@@ -1787,6 +1856,10 @@ function invalidateTradeCaches(l: EnrichedLaunch): void {
   tradeCacheGen++;
   chartCache.delete(l.curve.toLowerCase());
   holdersCache.delete(l.token.toLowerCase());
+  // Scan pra-trade yang in-flight tidak boleh melayani panel
+  // hasil rebuild sesudah trade (bug hunt 2026-12-02).
+  chartInflight.delete(l.curve.toLowerCase());
+  holdersInflight.delete(l.token.toLowerCase());
 }
 
 type HoldersData = { count: number; top: Array<{ address: string; balance: bigint }>; truncated: boolean; scannedTo: bigint };
@@ -1806,7 +1879,14 @@ function getHolders(l: EnrichedLaunch): Promise<HoldersData> {
   const p = scanTokenTransfers(l.token, l.blockNumber)
     .then((res) => {
       const data: HoldersData = { ...computeHolders(res.transfers, l.curve), truncated: res.truncated, scannedTo: res.scannedTo };
-      if (gen === tradeCacheGen) holdersCache.set(key, { at: Date.now(), data });
+      if (gen === tradeCacheGen) {
+        holdersCache.set(key, { at: Date.now(), data });
+        while (holdersCache.size > 20) {
+          const oldest = holdersCache.keys().next().value;
+          if (oldest === undefined) break;
+          holdersCache.delete(oldest);
+        }
+      }
       holdersInflight.delete(key);
       return data;
     })
@@ -1893,8 +1973,12 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
     const buttons = new Map<T, HTMLButtonElement>();
     for (const { value, label } of options) {
       const b = el("button", `btn seg-btn${active === value ? " active" : ""}`, label) as HTMLButtonElement;
+      b.setAttribute("aria-pressed", String(active === value));
       b.onclick = () => {
-        for (const [v, bb] of buttons) bb.classList.toggle("active", v === value);
+        for (const [v, bb] of buttons) {
+          bb.classList.toggle("active", v === value);
+          bb.setAttribute("aria-pressed", String(v === value));
+        }
         onPick(value);
       };
       buttons.set(value, b);
@@ -1906,6 +1990,7 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
   // me-reset preferensi mcap global untuk token berikutnya
   // (bug hunt 2026-12-02).
   let localValue: ChartValue = chartValue;
+  let localValuePicked = false;
   const valueSeg = segGroup<ChartValue>(
     [
       { value: "price", label: "price" },
@@ -1914,7 +1999,9 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
     localValue,
     (v) => {
       localValue = v;
+      localValuePicked = true;
       chartValue = v;
+      saveChartPrefs();
       void loadChart();
     },
   );
@@ -1924,6 +2011,7 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
     candleTimeframe,
     (tf) => {
       candleTimeframe = tf;
+      saveChartPrefs();
       void loadChart();
     },
   );
@@ -1936,6 +2024,7 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
     chartMode,
     (m) => {
       chartMode = m;
+      saveChartPrefs();
       void loadChart();
     },
   );
@@ -1945,8 +2034,11 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
   logBtn.onclick = () => {
     candleLog = !candleLog;
     logBtn.classList.toggle("active", candleLog);
+    logBtn.setAttribute("aria-pressed", String(candleLog));
+    saveChartPrefs();
     void loadChart();
   };
+  logBtn.setAttribute("aria-pressed", String(candleLog));
   toolbar.appendChild(logBtn);
   const currentLabel = el("span", "chart-current", "");
   toolbar.appendChild(currentLabel);
@@ -1977,6 +2069,12 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
         if (supply === null && localValue === "mcap") {
           localValue = "price";
           for (const [v, bb] of valueSeg.buttons) bb.classList.toggle("active", v === "price");
+        }
+        // Supply muncul belakangan: pulihkan preferensi global
+        // kalau user belum memilih manual di panel ini.
+        if (supply !== null && !localValuePicked && chartValue === "mcap" && localValue !== "mcap") {
+          localValue = "mcap";
+          for (const [v, bb] of valueSeg.buttons) bb.classList.toggle("active", v === "mcap");
         }
       }
       const useMcap = localValue === "mcap" && supply !== null;
@@ -2171,7 +2269,7 @@ function uniSwapShell(args: {
 /** Token menu (ETH / WETH / launches), filled by fillSwapMenu. */
 function swapMenuEl(): HTMLElement {
   const menu = el("div", "swap-menu hidden");
-  menu.setAttribute("role", "listbox");
+  menu.setAttribute("role", "menu");
   const search = el("input", "swap-menu-search") as HTMLInputElement;
   search.type = "search";
   search.placeholder = "Search by name, ticker or address";
@@ -2228,7 +2326,9 @@ function swapSelectorEl(): { wrap: HTMLElement; btn: HTMLButtonElement } {
 function fixedTokenPill(symbol: "ETH" | "WETH"): HTMLElement {
   const pill = el("button", "btn uni-pill") as HTMLButtonElement;
   pill.type = "button";
-  pill.setAttribute("aria-haspopup", "listbox");
+  pill.setAttribute("aria-haspopup", "menu");
+  pill.setAttribute("aria-expanded", "false");
+  pill.classList.add("swap-token-btn");
   // ETH shows the real diamond; WETH keeps its "W" monogram tile.
   if (symbol === "ETH") {
     pill.appendChild(ethDiamondTile());
@@ -2295,6 +2395,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   amountInput.type = "text";
   amountInput.inputMode = "decimal";
   amountInput.placeholder = "0.0";
+  amountInput.setAttribute("aria-label", "Amount to trade");
   const balRow = el("div", "balance-row");
   balRow.appendChild(el("span", "muted", "Balance"));
   const balVal = el("span", "balance-val", "…");
@@ -2312,6 +2413,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   const slipLabel = el("label", "", "Slippage (%)");
   const slipInput = el("input") as HTMLInputElement;
   slipInput.type = "number";
+  slipInput.setAttribute("aria-label", "Slippage tolerance in percent");
   slipInput.value = String(state.slippageBps / 100);
   slipInput.min = "0.1";
   slipInput.max = "50";
@@ -2319,10 +2421,12 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   slipInput.onchange = () => {
     const pct = Number(slipInput.value) || 1;
     state.slippageBps = Math.max(10, Math.min(5000, Math.round(pct * 100)));
+    saveSlippageBps();
     slipInput.value = String(state.slippageBps / 100);
     void updateQuote();
   };
   const quoteBox = el("div", "quote-box muted", "Enter an amount to see a live quote.");
+  quoteBox.setAttribute("aria-live", "polite");
   const execBtn = el("button", "btn primary", idleLabel(direction)) as HTMLButtonElement;
   if (opts.disableUntilQuote) execBtn.disabled = true;
   const resultBox = el("div", "result");
@@ -2362,6 +2466,8 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
     placeUniPills(dir);
     buyBtn.classList.toggle("active", dir === "buy");
     sellBtn.classList.toggle("active", dir === "sell");
+    buyBtn.setAttribute("aria-pressed", String(dir === "buy"));
+    sellBtn.setAttribute("aria-pressed", String(dir === "sell"));
     amountLabel.textContent = payLabel(dir);
     lastPlan = null;
     execBtn.textContent = idleLabel(dir);
@@ -2379,6 +2485,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
 
   let quoteSeq = 0;
   async function updateQuote(): Promise<void> {
+    if (!document.contains(amountInput)) return;
     // Sequence guard (bug hunt 2026-12-02): respons quote lama
     // tidak boleh menimpa quote untuk amount terbaru.
     const seq = ++quoteSeq;
@@ -2546,12 +2653,13 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
             const allowance = await getAllowance(ap.token, accountSnap, ap.spender);
             if (allowance < ap.amount) {
               m.statusBox.appendChild(el("div", "muted", `Approving ${shortAddr(ap.token)} for ${shortAddr(ap.spender)}…`));
-              const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount));
+              const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount), accountSnap);
               await waitReceipt(ah);
             }
           }
           m.statusBox.appendChild(el("div", "muted", "Sending swap — confirm in your wallet…"));
-          const hash = await sendTx(p.transaction);
+          const hash = await sendTx(p.transaction, accountSnap);
+          savePendingTx(hash, "swap");
           m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting for confirmation…`));
           const parsed = await waitForSwapReceipt(hash, l.curve!, accountSnap, accountSnap, isSellSnap, amountSnap, p.quote.minimumAmountOut);
           m.statusBox.appendChild(el("div", "ok", `Swap confirmed. Received ${fmtAmount(parsed.amountOut, outDec)} ${outSym}. Consumed ${fmtAmount(parsed.consumedAmountIn, inDec)}.`));
@@ -2745,6 +2853,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   amountInput.type = "text";
   amountInput.inputMode = "decimal";
   amountInput.placeholder = "0.0";
+  amountInput.setAttribute("aria-label", "Amount to trade");
   const balRow = el("div", "balance-row");
   balRow.appendChild(el("span", "muted", "Balance"));
   const balVal = el("span", "balance-val", "…");
@@ -2761,6 +2870,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   const slipLabel = el("label", "", "Slippage (%)");
   const slipInput = el("input") as HTMLInputElement;
   slipInput.type = "number";
+  slipInput.setAttribute("aria-label", "Slippage tolerance in percent");
   slipInput.value = String(state.slippageBps / 100);
   slipInput.min = "0.1";
   slipInput.max = "50";
@@ -2768,10 +2878,12 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   slipInput.onchange = () => {
     const pct = Number(slipInput.value) || 1;
     state.slippageBps = Math.max(10, Math.min(5000, Math.round(pct * 100)));
+    saveSlippageBps();
     slipInput.value = String(state.slippageBps / 100);
     void updateQuote();
   };
   const quoteBox = el("div", "quote-box muted", "Enter an ETH amount to see a live pool quote.");
+  quoteBox.setAttribute("aria-live", "polite");
   const execBtn = el("button", "btn primary", idleLabel(direction)) as HTMLButtonElement;
   if (opts.disableUntilQuote) execBtn.disabled = true;
   const resultBox = el("div", "result");
@@ -2808,6 +2920,8 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
     placeUniPills(dir);
     buyBtn.classList.toggle("active", dir === "buy");
     sellBtn.classList.toggle("active", dir === "sell");
+    buyBtn.setAttribute("aria-pressed", String(dir === "buy"));
+    sellBtn.setAttribute("aria-pressed", String(dir === "sell"));
     amountLabel.textContent = payLabel(dir);
     lastPlan = null;
     lastPartial = null;
@@ -2826,6 +2940,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
 
   let quoteSeq = 0;
   async function updateQuote(): Promise<void> {
+    if (!document.contains(amountInput)) return;
     // Sequence guard (bug hunt 2026-12-02): quote basi tidak
     // boleh menimpa lastMinOut/lastPartial untuk amount terbaru
     // — eksekusi pool buy memakai lastMinOut ini langsung.
@@ -2978,6 +3093,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         const buyAmount = lastAmountIn;
         const buyMinOut = lastMinOut;
         const buyPartial = lastPartial;
+        const buyAccount = state.account;
         const tx = buyPartial
           ? buildNativePoolBuyPartial(pool, buyAmount, buyMinOut, state.account)
           : buildNativePoolBuy(pool, buyAmount, buyMinOut, state.account);
@@ -2994,7 +3110,8 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
           try {
             reviewBeginSign();
             m.statusBox.appendChild(el("div", "muted", `Buying with ${fmtAmount(buyAmount, 18)} ETH via the native router — confirm in your wallet…`));
-            const hash = await sendTx(tx);
+            const hash = await sendTx(tx, buyAccount);
+            savePendingTx(hash, "pool buy");
             m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting…`));
             await waitReceipt(hash);
             m.statusBox.appendChild(el("div", "ok", "Pool buy confirmed."));
@@ -3045,12 +3162,13 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
             const allowance = await getAllowance(ap.token, accountSnap, ap.spender);
             if (allowance < ap.amount) {
               m.statusBox.appendChild(el("div", "muted", `Approving ${shortAddr(ap.token)} for ${shortAddr(ap.spender)}…`));
-              const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount));
+              const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount), accountSnap);
               await waitReceipt(ah);
             }
           }
           m.statusBox.appendChild(el("div", "muted", "Sending pool swap — confirm in your wallet…"));
-          const hash = await sendTx(p.transaction);
+          const hash = await sendTx(p.transaction, accountSnap);
+          savePendingTx(hash, "pool swap");
           m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting…`));
           await waitReceipt(hash);
           m.statusBox.appendChild(el("div", "ok", `Pool sell confirmed. Received at least ${fmtAmount(p.quote.minimumAmountOut, 18)} WETH (see the receipt for the exact amount).`));
@@ -3134,6 +3252,7 @@ function wrapSwapForm(opts: { initialDirection?: "buy" | "sell" }): SwapFormHand
   amountInput.type = "text";
   amountInput.inputMode = "decimal";
   amountInput.placeholder = "0.0";
+  amountInput.setAttribute("aria-label", "Amount to trade");
   const balRow = el("div", "balance-row");
   balRow.appendChild(el("span", "muted", "Balance"));
   const balVal = el("span", "balance-val", "…");
@@ -3147,6 +3266,7 @@ function wrapSwapForm(opts: { initialDirection?: "buy" | "sell" }): SwapFormHand
   balRow.appendChild(maxBtn);
   const slipInput = el("input") as HTMLInputElement; // unused (1:1) — the shell hides the slippage row
   const quoteBox = el("div", "quote-box muted", "Enter an amount to wrap or unwrap (1:1).");
+  quoteBox.setAttribute("aria-live", "polite");
   const execBtn = el("button", "btn primary", idleLabel(direction)) as HTMLButtonElement;
   const resultBox = el("div", "result");
 
@@ -3361,7 +3481,7 @@ function fillSwapMenu(q: string): void {
     if (query && !`${w.symbol} ${w.name} wrap unwrap`.toLowerCase().includes(query)) continue;
     const row = el("button", "swap-token-row") as HTMLButtonElement;
     row.type = "button";
-    row.setAttribute("role", "option");
+    row.setAttribute("role", "menuitem");
     // ETH shows the real diamond; WETH keeps its "W" monogram tile.
     if (w.symbol === "ETH") {
       row.appendChild(ethDiamondTile());
@@ -3383,6 +3503,7 @@ function fillSwapMenu(q: string): void {
       closeSwapMenu();
       renderSwapForm();
       try { history.replaceState(null, "", "#swap"); } catch { /* non-fatal */ }
+      document.querySelector<HTMLButtonElement>(".swap-token-btn")?.focus();
     };
     list.appendChild(row);
   }
@@ -3405,7 +3526,7 @@ function fillSwapMenu(q: string): void {
   for (const l of items) {
     const row = el("button", "swap-token-row") as HTMLButtonElement;
     row.type = "button";
-    row.setAttribute("role", "option");
+    row.setAttribute("role", "menuitem");
     row.appendChild(tokenTile(l, "sm"));
     const mid = el("div", "swap-token-mid");
     mid.appendChild(el("div", "swap-token-sym", `$${l.meta?.symbol ?? shortAddr(l.token)}`));
@@ -3422,6 +3543,7 @@ function fillSwapMenu(q: string): void {
       refreshSwapSelector();
       renderSwapForm();
       try { history.replaceState(null, "", `#swap/${l.token}`); } catch { /* non-fatal */ }
+      document.querySelector<HTMLButtonElement>(".swap-token-btn")?.focus();
     };
     list.appendChild(row);
   }
@@ -3572,6 +3694,8 @@ const DETAIL_SKELETON_HEIGHT_PX = 160;
 
 let detailRun = 0;
 
+let detailFocusPending = false;
+
 async function renderDetail(curve: string): Promise<void> {
   // Run guard (bug hunt 2026-12-02): load token A yang lambat
   // tidak boleh menimpa tampilan token B yang dibuka sesudahnya.
@@ -3635,7 +3759,9 @@ async function renderDetail(curve: string): Promise<void> {
   idBox.appendChild(tokenTile(l, "lg"));
   const names = el("div", "");
   const titleRow = el("div", "detail-title-row");
-  titleRow.appendChild(el("div", "detail-symbol", `$${meta.symbol}`));
+  const titleEl = el("h1", "detail-symbol", `$${meta.symbol}`);
+  titleEl.tabIndex = -1;
+  titleRow.appendChild(titleEl);
   titleRow.appendChild(el("span", `badge status-${st.status}`, curveStatusLabel(st.status)));
   names.appendChild(titleRow);
   const nameEl = el("div", "muted detail-name", meta.name);
@@ -3687,6 +3813,12 @@ async function renderDetail(curve: string): Promise<void> {
   }
   header.appendChild(stats);
   view.appendChild(header);
+  // Pindah focus ke judul detail supaya keyboard/screen reader
+  // tidak tertinggal di body sesudah ganti view (bug hunt 2026-12-02).
+  if (detailFocusPending) {
+    detailFocusPending = false;
+    titleEl.focus({ preventScroll: true });
+  }
   // Vol 24h comes from the home day-stats scan when it has landed; until
   // then use this token's own trade history (same 24h window, real swaps).
   if (!day && volValue) {
@@ -3737,6 +3869,7 @@ function detailTabs(
 ): HTMLElement {
   const wrap = el("div", "panel detail-tabs");
   const tabRow = el("div", "seg");
+  tabRow.setAttribute("role", "tablist");
   const body = el("div", "detail-tab-body");
   const tabs = [
     { id: "trades", label: "Trades" },
@@ -3748,9 +3881,14 @@ function detailTabs(
   const btns = new Map<string, HTMLButtonElement>();
   for (const t of tabs) {
     const b = el("button", `btn seg-btn${t.id === active ? " active" : ""}`, t.label) as HTMLButtonElement;
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(t.id === active));
     b.onclick = () => {
       active = t.id;
-      for (const [id, bb] of btns) bb.classList.toggle("active", id === t.id);
+      for (const [id, bb] of btns) {
+        bb.classList.toggle("active", id === t.id);
+        bb.setAttribute("aria-selected", String(id === t.id));
+      }
       void loadTab();
     };
     btns.set(t.id, b);
@@ -3927,6 +4065,7 @@ function detailTabs(
 // ---------------------------------------------------------------------------
 
 let configsLoading = false;
+let configsLoadedAt = 0;
 
 function renderConfigOptions(): boolean {
   const sel = $("#create-config") as HTMLSelectElement;
@@ -3954,7 +4093,7 @@ async function loadConfigsForForm(): Promise<void> {
   const sel = $("#create-config") as HTMLSelectElement;
   const info = $("#config-status");
   if (configsLoading) return;
-  if (state.configs.length > 0) {
+  if (state.configs.length > 0 && Date.now() - configsLoadedAt < 300_000) {
     // Already loaded (e.g. preloaded at boot) — just render the dropdown.
     if (!renderConfigOptions()) info.textContent = "No enabled configs found on this deployment.";
     return;
@@ -3966,7 +4105,15 @@ async function loadConfigsForForm(): Promise<void> {
   // hanya dilepas saat listConfigs benar-benar settle, supaya
   // Retry tidak menjalankan scan kedua bersamaan (bug hunt 2026-12-02).
   const load = listConfigs(100);
-  void load.catch(() => { /* ditangani di bawah */ }).finally(() => { configsLoading = false; });
+  void load.then((res) => {
+    // Hasil yang mendarat sesudah race timeout tetap dipakai,
+    // bukan dibuang (bug hunt 2026-12-02).
+    if (state.configs.length === 0) {
+      state.configs = res.configs;
+      configsLoadedAt = Date.now();
+      if (renderConfigOptions()) info.textContent = "";
+    }
+  }).catch(() => { /* ditangani di bawah */ }).finally(() => { configsLoading = false; });
   try {
     const res = await Promise.race([
       load,
@@ -3974,6 +4121,7 @@ async function loadConfigsForForm(): Promise<void> {
         setTimeout(() => reject(new Error("Timed out after 60s — the RPC is slow or unreachable.")), 60_000)),
     ]);
     state.configs = res.configs;
+    configsLoadedAt = Date.now();
     if (!renderConfigOptions()) {
       info.textContent = "No enabled configs found on this deployment.";
     }
@@ -4389,6 +4537,7 @@ function handleCreateImageFile(file: File | undefined | null): void {
  * lagi tidak boleh membuka modal dengan data identik
  * (bug hunt 2026-12-02). */
 function resetCreateForm(): void {
+  clearCreateDraft();
   for (const id of ["#create-name", "#create-symbol", "#create-desc",
     "#create-link-web", "#create-link-x", "#create-link-tg", "#create-metadata"]) {
     const input = $(id) as HTMLInputElement | HTMLTextAreaElement | null;
@@ -4412,6 +4561,36 @@ function clearCreateImage(): void {
   refreshMetadataURI();
 }
 
+const CREATE_DRAFT_KEY = "giwapad.createDraft";
+const CREATE_DRAFT_FIELDS = ["create-name", "create-symbol", "create-desc", "create-link-web", "create-link-x", "create-link-tg", "create-image-link"];
+function saveCreateDraft(): void {
+  try {
+    const draft: Record<string, string> = {};
+    for (const id of CREATE_DRAFT_FIELDS) {
+      const input = document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | null;
+      if (input) draft[id] = input.value;
+    }
+    localStorage.setItem(CREATE_DRAFT_KEY, JSON.stringify(draft));
+  } catch { /* non-fatal */ }
+}
+function restoreCreateDraft(): void {
+  try {
+    const raw = localStorage.getItem(CREATE_DRAFT_KEY);
+    if (!raw) return;
+    const draft = JSON.parse(raw) as Record<string, unknown>;
+    for (const id of CREATE_DRAFT_FIELDS) {
+      const input = document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | null;
+      const v = draft[id];
+      if (input && typeof v === "string" && v) input.value = v;
+    }
+    const link = draft["create-image-link"];
+    if (typeof link === "string" && link) setCreateImageLink(link);
+  } catch { /* draft rusak — abaikan */ }
+}
+function clearCreateDraft(): void {
+  try { localStorage.removeItem(CREATE_DRAFT_KEY); } catch { /* non-fatal */ }
+}
+
 function initCreateForm(): void {
   // Fuel bar: 20 empty segments (a fresh token has 0% fuel).
   const fuel = $("#preview-fuel");
@@ -4422,6 +4601,11 @@ function initCreateForm(): void {
   nameEl.addEventListener("input", refreshCreatePreview);
   symEl.addEventListener("input", refreshCreatePreview);
   descEl.addEventListener("input", refreshCreatePreview);
+  // Draft form bertahan sesudah reload (bug hunt 2026-12-02).
+  restoreCreateDraft();
+  for (const id of CREATE_DRAFT_FIELDS) {
+    document.getElementById(id)?.addEventListener("input", saveCreateDraft);
+  }
   for (const id of ["create-link-web", "create-link-x", "create-link-tg"]) {
     $(`#${id}`).addEventListener("input", () => {
       const note = $("#create-links-note");
@@ -4605,6 +4789,44 @@ function closeReviewModal(): void {
 }
 
 /** Sign started: lock the dialog (no dismiss) and show the waiting state. */
+// Tx yang sudah broadcast dicatat: reload/tutup tab di tengah
+// menunggu receipt tidak boleh menghapus semua jejak (user bisa
+// launch/swap dobel tanpa sadar) — bug hunt 2026-12-02.
+const PENDING_TX_KEY = "giwapad.pendingTx";
+function savePendingTx(hash: string, kind: string): void {
+  try { localStorage.setItem(PENDING_TX_KEY, JSON.stringify({ hash, kind, at: Date.now() })); } catch { /* non-fatal */ }
+}
+function clearPendingTx(): void {
+  try { localStorage.removeItem(PENDING_TX_KEY); } catch { /* non-fatal */ }
+}
+async function checkPendingTx(): Promise<void> {
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(PENDING_TX_KEY); } catch { /* abaikan */ }
+  if (!raw) return;
+  let rec: { hash?: string; kind?: string; at?: number };
+  try { rec = JSON.parse(raw) as { hash?: string; kind?: string; at?: number }; } catch { clearPendingTx(); return; }
+  if (!rec.hash || (rec.at && Date.now() - rec.at > 24 * 3600 * 1000)) { clearPendingTx(); return; }
+  const main = document.querySelector("main");
+  if (!main) return;
+  const box = el("div", "warn pending-tx-note");
+  box.appendChild(el("span", "", `A ${rec.kind ?? "transaction"} (${shortAddr(rec.hash)}) was sent before this page was reloaded. Checking its status… `));
+  const link = el("a", "", "View on explorer") as HTMLAnchorElement;
+  link.href = `${EXPLORER_URL}/tx/${rec.hash}`;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  box.appendChild(link);
+  main.prepend(box);
+  try {
+    const receipt = await getPublicClient().getTransactionReceipt({ hash: rec.hash as Hash });
+    box.firstChild!.textContent = receipt.status === "reverted"
+      ? `The ${rec.kind ?? "transaction"} sent before the reload reverted on-chain. `
+      : `The ${rec.kind ?? "transaction"} sent before the reload confirmed on-chain — do not send it again. `;
+    clearPendingTx();
+  } catch {
+    box.firstChild!.textContent = `The ${rec.kind ?? "transaction"} sent before the reload has no receipt yet — it may still be pending. Do not resend it yet. `;
+  }
+}
+
 function reviewBeginSign(): void {
   reviewBusy = true;
   // Baris status percobaan sign sebelumnya tidak boleh menumpuk
@@ -4622,6 +4844,7 @@ function reviewBeginSign(): void {
 /** Sign succeeded: hide Sign, turn Cancel into Close, focus it. */
 function reviewFinish(): void {
   reviewBusy = false;
+  clearPendingTx();
   const signBtn = $("#launch-review-sign") as HTMLButtonElement;
   const cancelBtn = $("#launch-review-cancel") as HTMLButtonElement;
   const xBtn = $("#launch-review-x") as HTMLButtonElement;
@@ -4826,7 +5049,8 @@ async function handleCreate(): Promise<void> {
       try {
         reviewBeginSign();
         m.statusBox.appendChild(el("div", "muted", "Sending createLaunch — confirm in your wallet…"));
-        const hash = await sendTx(preview.transaction);
+        const hash = await sendTx(preview.transaction, account);
+        savePendingTx(hash, "launch");
         m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting for confirmation…`));
         const created = await waitForLaunchCreated(hash, c.configId, c.configHash);
         // Show the new launch immediately — do NOT wait for the bulk scan
@@ -4897,8 +5121,12 @@ function showView(name: "discover" | "create" | "detail" | "profile" | "swap" | 
   // reached from the wallet dropdown, and Detail never has an active tab.
   // The mobile hamburger items mirror the desktop tabs' active state.
   for (const t of ["discover", "create", "swap", "docs"] as const) {
-    $(`#tab-${t}`).classList.toggle("active", t === name);
-    $(`#mnav-${t}`).classList.toggle("active", t === name);
+    const tabEl = $(`#tab-${t}`);
+    const mnavEl = $(`#mnav-${t}`);
+    tabEl.classList.toggle("active", t === name);
+    mnavEl.classList.toggle("active", t === name);
+    if (t === name) { tabEl.setAttribute("aria-current", "page"); mnavEl.setAttribute("aria-current", "page"); }
+    else { tabEl.removeAttribute("aria-current"); mnavEl.removeAttribute("aria-current"); }
   }
   // "Recently viewed" is a discovery aid — it does not belong on Profile,
   // Swap, Docs, or the token detail view.
@@ -5003,6 +5231,8 @@ function setupWalletListeners(): void {
       // sebagai terhubung (bug hunt 2026-12-02).
       if (state.account) {
         state.account = null;
+        state.ethBalance = 0n;
+        state.wethBalance = 0n;
         state.holdings.clear();
         state.holdingsFor = null;
         if (!reviewBusy) closeReviewModal();
@@ -5017,6 +5247,10 @@ function setupWalletListeners(): void {
     }
     if (next.toLowerCase() === state.account?.toLowerCase()) return;
     state.account = next;
+    // Saldo akun lama tidak boleh dipakai cek buy/fee akun
+    // baru (bug hunt 2026-12-02).
+    state.ethBalance = 0n;
+    state.wethBalance = 0n;
     state.holdings.clear();
     state.holdingsFor = null;
     // Modal review yang terbuka dibangun untuk akun lama:
@@ -5046,6 +5280,28 @@ function setupWalletListeners(): void {
 
 async function boot(): Promise<void> {
   setupWalletListeners();
+  void checkPendingTx();
+  // Sinkron antar-tab: tema + cache launch (bug hunt 2026-12-02).
+  window.addEventListener("storage", (e) => {
+    if (e.key === THEME_STORAGE_KEY) {
+      const t = readSavedTheme();
+      if (t) applyTheme(t, false);
+    }
+    if (e.key === LAUNCH_CACHE_KEY && e.newValue) {
+      const other = loadLaunchCache();
+      const known = new Set(state.launches.map((l) => l.curve.toLowerCase()));
+      const fresh = other.launches.filter((l) => !known.has(l.curve.toLowerCase()));
+      if (fresh.length > 0) {
+        state.launches = [...state.launches, ...fresh].sort((a, b) => Number(b.blockNumber - a.blockNumber));
+        renderDiscoverDebounced();
+        void enrichLaunches();
+      }
+    }
+  });
+  // Peringatan reload/tutup tab selagi tx menunggu konfirmasi.
+  window.addEventListener("beforeunload", (e) => {
+    if (reviewBusy) e.preventDefault();
+  });
   // Uniswap-style background blobs (all pages — body.bg-blobs is set once
   // here and never toggled). Decorative layer, created once, never
   // intercepts clicks.
@@ -5239,6 +5495,9 @@ async function boot(): Promise<void> {
     const h = location.hash.replace(/^#\/?/, "");
     if (!h.startsWith("detail/")) return;
     const curve = h.slice("detail/".length);
+    // Target malformed tidak boleh memicu scan bulk penuh
+    // (bug hunt 2026-12-02).
+    if (!/^0x[0-9a-fA-F]{40}$/.test(curve)) return;
     let launch = state.launches.find((x) => x.curve.toLowerCase() === curve.toLowerCase());
     if (!launch) {
       // Not in the cache (fresh browser): one bulk scan on the separate
@@ -5268,6 +5527,7 @@ async function boot(): Promise<void> {
     let target: string | null = null;
     if (h.startsWith("swap/")) target = h.slice("swap/".length);
     let launch: EnrichedLaunch | undefined;
+    if (target && !/^0x[0-9a-fA-F]{40}$/.test(target)) target = null;
     if (target) {
       launch = state.launches.find((x) => x.token.toLowerCase() === target!.toLowerCase() || x.curve.toLowerCase() === target!.toLowerCase());
       if (!launch) {

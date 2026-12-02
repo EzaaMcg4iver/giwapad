@@ -265,13 +265,19 @@ function giwaSepoliaAddParams(): Record<string, unknown> {
  * (code 4001) at any step stops the flow with a readable Error — never a
  * raw provider object, never a retry loop.
  */
+function parseChainId(v: unknown): number | null {
+  if (typeof v !== "string") return null;
+  const n = v.startsWith("0x") || v.startsWith("0X") ? Number.parseInt(v, 16) : Number.parseInt(v, 10);
+  return Number.isFinite(n) ? n : null;
+}
+
 export async function ensureGiwaChain(): Promise<void> {
   const eth = (window as unknown as { ethereum?: { request: (a: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
   if (!eth) throw new Error("No injected wallet found.");
   const chainIdHex = `0x${CHAIN_ID.toString(16)}`;
   try {
     const current = (await eth.request({ method: "eth_chainId" })) as string;
-    if (typeof current === "string" && Number.parseInt(current, 16) === CHAIN_ID) return;
+    if (parseChainId(current) === CHAIN_ID) return;
   } catch (err) {
     // A failed chain read must not block the connect attempt; fall through
     // to the switch below. A rejection here is not a thing, so just continue.
@@ -284,10 +290,20 @@ export async function ensureGiwaChain(): Promise<void> {
     });
     // Verifikasi ulang: wallet bisa resolve switch tanpa benar-
     // benar berpindah — tx tidak boleh terkirim di chain salah
-    // (bug hunt 2026-12-02).
-    const after = (await eth.request({ method: "eth_chainId" })) as string;
-    if (typeof after === "string" && Number.parseInt(after, 16) === CHAIN_ID) return;
-    throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
+    // (bug hunt 2026-12-02). Kegagalan BACA sesudah switch tidak
+    // menggagalkan send (wallet mungkin sudah benar pindah);
+    // hanya chain yang terbaca dan salah yang menggagalkan.
+    try {
+      const after = (await eth.request({ method: "eth_chainId" })) as string;
+      if (parseChainId(after) === CHAIN_ID) return;
+      if (parseChainId(after) !== null) {
+        throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
+      }
+      return;
+    } catch (verifyErr) {
+      if (verifyErr instanceof Error && verifyErr.message.includes("did not switch")) throw verifyErr;
+      return;
+    }
   } catch (err) {
     if (providerErrorCode(err) === 4001) throw new Error("Chain switch rejected in wallet, try again.");
     if (!isUnknownChainError(err)) throw err;
@@ -306,9 +322,13 @@ export async function ensureGiwaChain(): Promise<void> {
         method: "wallet_switchEthereumChain",
         params: [{ chainId: chainIdHex }],
       });
-      const after = (await eth.request({ method: "eth_chainId" })) as string;
-      if (!(typeof after === "string" && Number.parseInt(after, 16) === CHAIN_ID)) {
-        throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
+      try {
+        const after = (await eth.request({ method: "eth_chainId" })) as string;
+        if (parseChainId(after) !== null && parseChainId(after) !== CHAIN_ID) {
+          throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
+        }
+      } catch (verifyErr) {
+        if (verifyErr instanceof Error && verifyErr.message.includes("did not switch")) throw verifyErr;
       }
     } catch (switchErr) {
       if (providerErrorCode(switchErr) === 4001) throw new Error("Chain switch rejected in wallet, try again.");
@@ -1099,15 +1119,17 @@ export async function waitForLaunchCreated(
   // (bug hunt 2026-12-02). Timeout 10 menit (bukan default 180s)
   // + onReplaced supaya cancel/speed-up di wallet tidak
   // menggantung modal sampai timeout.
+  // onReplaced TIDAK boleh throw: viem memanggilnya sebelum
+  // resolve, throw bikin promise menggantung selamanya
+  // (bug hunt 2026-12-02). Simpan reason, cek sesudah await.
+  let replacedReason: string | null = null;
   const full = await client.waitForTransactionReceipt({
     hash,
     timeout: 600_000,
-    onReplaced: (replacement) => {
-      if (replacement.reason === "cancelled") {
-        throw new Error("Transaction was cancelled in the wallet.");
-      }
-    },
+    onReplaced: (replacement) => { replacedReason = replacement.reason; },
   });
+  if (replacedReason === "cancelled") throw new Error("Transaction was cancelled in the wallet.");
+  if (replacedReason === "replaced") throw new Error("Transaction was replaced by another transaction in the wallet — check the explorer before retrying.");
   const created = parseAmmoraV4LaunchCreatedReceipt(full, FACTORY);
   if (created.configId !== expectedConfigId || created.configHash.toLowerCase() !== expectedConfigHash.toLowerCase()) {
     throw new Error("Launch receipt does not match the selected Config — do not trust this result.");
@@ -1136,15 +1158,14 @@ export async function waitForSwapReceipt(
   const client = getPublicClient();
   // Sama seperti waitForLaunchCreated: tunggu sampai ke-mine,
   // jangan error palsu yang memancing sign ulang (swap dobel).
+  let replacedReason: string | null = null;
   const receipt = await client.waitForTransactionReceipt({
     hash,
     timeout: 600_000,
-    onReplaced: (replacement) => {
-      if (replacement.reason === "cancelled") {
-        throw new Error("Transaction was cancelled in the wallet.");
-      }
-    },
+    onReplaced: (replacement) => { replacedReason = replacement.reason; },
   });
+  if (replacedReason === "cancelled") throw new Error("Transaction was cancelled in the wallet.");
+  if (replacedReason === "replaced") throw new Error("Transaction was replaced by another transaction in the wallet — check the explorer before retrying.");
   const parsed = parseAmmoraV4SwapReceipt(receipt, curve, {
     trader,
     recipient,

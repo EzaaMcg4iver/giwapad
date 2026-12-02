@@ -643,6 +643,7 @@ label { display: block; font-size: var(--text-sm); font-weight: 500; color: var(
   background: transparent;
 }
 #view-profile .hold-row:hover { background: var(--panel2); }
+#view-profile .hold-row:focus-visible { background: var(--panel2); box-shadow: var(--focus-ring); }
 #view-profile .hold-row .k { font-weight: 700; color: var(--text); }
 #view-profile .hold-row .v { color: var(--text); }
 /* Profile header row: "Profile" title with the theme toggle at the right
