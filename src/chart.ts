@@ -202,7 +202,13 @@ function resolveBucketMs(timeframe: CandleTimeframe): number {
  */
 export function buildCandles(trades: TradeEvent[], timeframe: CandleTimeframe): Candle[] {
   if (trades.length === 0) return [];
-  const bucketMs = resolveBucketMs(timeframe);
+  let bucketMs = resolveBucketMs(timeframe);
+  // Batasi jumlah candle: timeframe 1s di token hiperaktif bisa
+  // menghasilkan puluhan ribu candle → DOM freeze. Lebarkan
+  // bucket sampai muat (bug hunt 2026-12-02).
+  const MAX_CANDLES = 2000;
+  const spanMs = trades[trades.length - 1].timeMs - trades[0].timeMs;
+  while (spanMs / bucketMs > MAX_CANDLES) bucketMs *= 2;
   const byBucket = new Map<number, TradeEvent[]>();
   for (const t of trades) {
     const bucket = Math.floor(t.timeMs / bucketMs);

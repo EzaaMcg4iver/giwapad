@@ -238,7 +238,7 @@ h4 { margin: 4px 0 8px; font-size: var(--text-base); font-weight: 600; line-heig
 .wallet { display: flex; align-items: center; gap: 8px; flex: none; }
 /* A failed-connect error renders inside the wallet box; keep it from eating
    the single header row. */
-.wallet .error { max-width: 300px; padding: 8px 10px; font-size: var(--text-sm); }
+.wallet .error { max-width: min(300px, 32vw); padding: 8px 10px; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .addr { font-family: ui-monospace, monospace; background: var(--panel2); padding: 6px 10px; border-radius: var(--radius-sm); }
 
 /* Wallet dropdown (connected state): short address button, menu with
@@ -479,7 +479,7 @@ label { display: block; font-size: var(--text-sm); font-weight: 500; color: var(
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 2px 7px; flex: none;
 }
 .recent-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 12px 4px 0; font-size: var(--text-sm); }
-.recent-chip { min-height: 32px; padding: 4px 12px; font-size: var(--text-sm); }
+.recent-chip { min-height: 36px; padding: 4px 12px; font-size: var(--text-sm); }
 
 /* Token tile: metadata image when one exists, monogram otherwise. */
 .token-tile { position: relative; flex: none; border-radius: var(--radius-md); overflow: hidden; background: var(--panel2); }
@@ -574,7 +574,8 @@ label { display: block; font-size: var(--text-sm); font-weight: 500; color: var(
 .detail-header { margin: 16px 0; }
 .detail-id { display: flex; gap: 14px; align-items: center; }
 .detail-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.detail-symbol { font-size: var(--text-3xl); font-weight: 800; line-height: 1.2; letter-spacing: -0.01em; }
+.detail-symbol { font-size: var(--text-3xl); font-weight: 800; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.detail-id > div { min-width: 0; }
 .detail-addr-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .detail-stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-top: 16px; }
 .detail-stat { background: var(--panel2); border-radius: var(--radius-md); padding: 10px 12px; }
@@ -721,6 +722,7 @@ body.bg-blobs #bg-blobs { display: block; }
    live in the hamburger dropdown, so nothing wraps. No horizontal
    overflow at any width. */
 @media (max-width: 900px) {
+  .docs h2, .how-it-works { scroll-margin-top: 132px; }
   .topbar { flex-wrap: wrap; padding: 10px 12px; gap: 10px; }
   .header-search { order: 3; flex: 1 1 100%; max-width: none; }
   .tabs { display: none; }
@@ -810,7 +812,7 @@ body.bg-blobs #bg-blobs { display: block; }
 }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 0; }
 .modal-head h2 { margin: 0; font-size: var(--text-xl); }
-.modal-x { width: 32px; height: 32px; min-height: 32px; font-size: 15px; }
+.modal-x { width: 36px; height: 36px; min-height: 36px; font-size: 15px; }
 .modal-body { padding: 12px 16px; overflow-y: auto; }
 .modal-body .row { align-items: flex-start; }
 .modal-warn { padding: 0 16px 12px; }
@@ -825,7 +827,7 @@ body.bg-blobs #bg-blobs { display: block; }
 .uri-wrap { flex: 1; min-width: 0; }
 .uri-text { font-family: ui-monospace, monospace; font-size: var(--text-xs); word-break: break-all; }
 .uri-label { font-size: var(--text-sm); }
-.copy-btn { flex-shrink: 0; min-height: 32px; padding: 4px 10px; font-size: var(--text-sm); }
+.copy-btn { flex-shrink: 0; min-height: 36px; padding: 4px 10px; font-size: var(--text-sm); }
 .uri-full {
   font-family: ui-monospace, monospace; font-size: var(--text-xs); word-break: break-all;
   white-space: pre-wrap; max-height: 120px; overflow-y: auto;
@@ -878,7 +880,7 @@ body.bg-blobs #bg-blobs { display: block; }
    .uni-swap (built by uniSwapShell); the detail Trade panel is untouched. */
 .uni-swap { display: flex; flex-direction: column; gap: 4px; }
 .uni-toolbar { display: flex; justify-content: flex-end; }
-.uni-gear { width: 32px; height: 32px; min-height: 32px; font-size: 15px; }
+.uni-gear { width: 36px; height: 36px; min-height: 36px; font-size: 15px; }
 .uni-slip-row { display: flex; align-items: center; gap: 8px; margin: 2px 0 6px; font-size: var(--text-sm); color: var(--muted); }
 .uni-slip-row input { width: 84px; min-height: 36px; text-align: right; }
 .uni-panel { background: var(--panel2); border-radius: 16px; padding: 10px 12px 14px; }
@@ -890,6 +892,7 @@ body.bg-blobs #bg-blobs { display: block; }
   padding: 0; min-height: 0; font-size: 26px; font-weight: 600; color: var(--text);
 }
 .uni-amount:focus { border-color: transparent; box-shadow: none; }
+.uni-amount:focus-visible { box-shadow: var(--focus-ring); }
 .uni-amount::placeholder { color: var(--muted); }
 .uni-receive { flex: 1; min-width: 0; font-size: 26px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 .uni-receive.uni-empty { color: var(--muted); }
@@ -1031,4 +1034,9 @@ body.bg-blobs #bg-blobs { display: block; }
   .home-banner { padding: 28px 0 6px; }
   #token-grid { grid-template-columns: 1fr; }
   .stat-card { min-width: calc(50% - 6px); }
+}
+
+/* iOS Safari auto-zoom saat focus input <16px (bug hunt 2026-12-02). */
+@media (pointer: coarse) {
+  input, textarea, select { font-size: max(16px, 1em); }
 }

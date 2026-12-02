@@ -371,8 +371,11 @@ export async function listConfigs(limit = 10): Promise<{ nextConfigId: bigint; c
   const total = nextConfigId > 1n ? nextConfigId - 1n : 0n;
   const count = Math.min(limit, Number(total));
   const configs: LaunchConfig[] = [];
+  // Muat config TERBARU, bukan 10 tertua: id di atas limit
+  // tidak boleh hilang dari dropdown (bug hunt 2026-12-02).
+  const firstId = total - BigInt(count) + 1n;
   for (let i = 0; i < count; i++) {
-    configs.push(await getAmmoraV4ConfigAtBlock(client, REGISTRY, BigInt(i + 1), blockNumber));
+    configs.push(await getAmmoraV4ConfigAtBlock(client, REGISTRY, firstId + BigInt(i), blockNumber));
   }
   return { nextConfigId, configs, blockNumber };
 }

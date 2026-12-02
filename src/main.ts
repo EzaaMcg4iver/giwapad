@@ -123,7 +123,10 @@ function esc(s: string): string {
 }
 
 function showError(box: HTMLElement, err: unknown): void {
-  box.innerHTML = "";
+  // Append, jangan hapus isi box: baris status modal (termasuk
+  // hash tx) tidak boleh hilang saat error ditampilkan
+  // (bug hunt 2026-12-02). Error lama diganti, bukan ditumpuk.
+  for (const old of box.querySelectorAll(":scope > .error")) old.remove();
   const d = el("div", "error", friendlyErrorMessage(err));
   box.appendChild(d);
 }
@@ -182,30 +185,43 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
       const uri = (l.metadataURI || "").trim();
       if (uri) {
         // metadataURI ditulis bebas oleh creator token on-chain:
-        // hanya https (atau ipfs via gateway), dengan timeout dan
-        // batas ukuran — jangan fetch URL sembarang tanpa batas
-        // (bug hunt 2026-12-02).
-        const jsonUrl = uri.startsWith("ipfs://") ? `https://ipfs.io/ipfs/${uri.slice(7)}` : uri;
-        if (jsonUrl.startsWith("https://")) {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 8000);
+        // data: URI di-decode lokal (token hasil launch ConkFun
+        // sendiri memakai data:application/json;base64), URL
+        // remote hanya https (atau ipfs via gateway) dengan
+        // timeout dan batas ukuran — jangan fetch URL sembarang
+        // tanpa batas (bug hunt 2026-12-02).
+        let meta: { image?: unknown } | null = null;
+        if (uri.startsWith("data:application/json;base64,")) {
           try {
-            const res = await fetch(jsonUrl, { signal: ctrl.signal });
-            if (res.ok) {
-              const text = await res.text();
-              if (text.length <= 512 * 1024) {
-                const meta = JSON.parse(text) as { image?: unknown };
-                if (typeof meta.image === "string" && meta.image) {
-                  const img = meta.image.startsWith("ipfs://")
-                    ? `https://ipfs.io/ipfs/${meta.image.slice(7)}`
-                    : meta.image;
-                  if (img.startsWith("https://")) url = img;
+            const b64 = uri.slice("data:application/json;base64,".length);
+            if (b64.length <= 512 * 1024) {
+              const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+              meta = JSON.parse(new TextDecoder().decode(bytes)) as { image?: unknown };
+            }
+          } catch { /* metadata rusak — monogram fallback */ }
+        } else {
+          const jsonUrl = uri.startsWith("ipfs://") ? `https://ipfs.io/ipfs/${uri.slice(7)}` : uri;
+          if (jsonUrl.startsWith("https://")) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 8000);
+            try {
+              const res = await fetch(jsonUrl, { signal: ctrl.signal });
+              if (res.ok) {
+                const text = await res.text();
+                if (text.length <= 512 * 1024) {
+                  meta = JSON.parse(text) as { image?: unknown };
                 }
               }
+            } finally {
+              clearTimeout(timer);
             }
-          } finally {
-            clearTimeout(timer);
           }
+        }
+        if (meta && typeof meta.image === "string" && meta.image) {
+          const img = meta.image.startsWith("ipfs://")
+            ? `https://ipfs.io/ipfs/${meta.image.slice(7)}`
+            : meta.image;
+          if (img.startsWith("https://")) url = img;
         }
       }
     } catch { /* no image — monogram fallback */ }
@@ -227,14 +243,19 @@ function tokenTile(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement {
   void fetchTokenImage(l).then((url) => {
     if (!url) return;
     const img = document.createElement("img");
-    img.src = url;
     img.alt = l.meta?.symbol ?? "";
     img.className = "token-img";
     img.loading = "lazy";
     img.decoding = "async";
+    // Monogram diganti hanya sesudah gambar benar-benar termuat:
+    // URL mati tidak boleh meninggalkan tile kosong permanen
+    // (bug hunt 2026-12-02).
+    img.onload = () => {
+      wrap.innerHTML = "";
+      wrap.appendChild(img);
+    };
     img.onerror = () => img.remove();
-    wrap.innerHTML = "";
-    wrap.appendChild(img);
+    img.src = url;
   });
   return wrap;
 }
@@ -357,8 +378,22 @@ function loadLaunchCache(): { launches: Launch[]; scannedTo: bigint } {
 
 function saveLaunchCache(launches: Launch[], scannedTo: bigint): void {
   try {
+    // Hanya field Launch murni yang disimpan: meta/curveData
+    // hasil enrich mengandung BigInt dan membuat JSON.stringify
+    // melempar diam-diam — cache tidak pernah ter-persist
+    // sesudah enrich pertama (bug hunt 2026-12-02).
     localStorage.setItem(LAUNCH_CACHE_KEY, JSON.stringify({
-      launches: launches.map((l) => ({ ...l, configId: l.configId.toString(), blockNumber: l.blockNumber.toString() })),
+      launches: launches.map((l) => ({
+        token: l.token,
+        curve: l.curve,
+        creator: l.creator,
+        configId: l.configId.toString(),
+        configHash: l.configHash,
+        protocolVersion: l.protocolVersion,
+        metadataURI: l.metadataURI,
+        blockNumber: l.blockNumber.toString(),
+        txHash: l.txHash,
+      })),
       scannedTo: scannedTo.toString(),
     }));
   } catch { /* storage full or unavailable — non-fatal */ }
@@ -1228,13 +1263,22 @@ async function pollFlightLog(): Promise<void> {
   }
 }
 
+let launchScannedTo: bigint | null = null;
+
 async function pollFlightLogInner(): Promise<void> {
   try {
     const client = getPublicClient();
     const latest = await client.getBlockNumber();
-    const from = state.chainHead ? state.chainHead.block + 1n : latest;
+    // Marker scan launch terpisah dari chainHead: chainHead
+    // dimajukan loadDayStats sesudah scan, sehingga blok di
+    // antaranya tidak pernah ter-scan (bug hunt 2026-12-02).
+    if (launchScannedTo === null) {
+      launchScannedTo = loadLaunchCache().scannedTo;
+    }
+    const from = launchScannedTo + 1n;
     if (latest >= from) {
       const fresh = await scanLaunchEvents(from, latest);
+      launchScannedTo = latest;
       if (fresh.length > 0) {
         const known = new Set(state.launches.map((l) => l.curve.toLowerCase()));
         const added = fresh.filter((l) => !known.has(l.curve.toLowerCase()));
@@ -1259,6 +1303,12 @@ function renderDiscoverDebounced(): void {
   if (discoverRenderTimer) return;
   discoverRenderTimer = setTimeout(() => {
     discoverRenderTimer = null;
+    // Jangan rebuild grid tersembunyi di view lain, dan jangan
+    // hancurkan elemen yang sedang keyboard-focus di grid
+    // (bug hunt 2026-12-02).
+    if (state.view !== "discover") return;
+    const grid = $("#token-grid");
+    if (grid && document.activeElement && grid.contains(document.activeElement)) return;
     renderDiscover();
   }, 300);
 }
@@ -1278,25 +1328,36 @@ async function enrichLaunchesInner(): Promise<void> {
   // is on a detail view the enrichment pauses, so the detail's own reads
   // (meta, curve state, chart scan) never queue behind this loop — that
   // queue was the ~40–50 s cold detail load.
-  for (const l of state.launches) {
-    while (state.view === "detail") {
-      await new Promise((r) => setTimeout(r, 400));
+  // Loop diulang selama masih ada launch belum ter-enrich:
+  // launch yang masuk di tengah loop (state.launches diganti
+  // array baru oleh poll/scan) tidak boleh kelewat seumur sesi
+  // (bug hunt 2026-12-02).
+  const attempted = new Set<string>();
+  for (;;) {
+    const pending = state.launches.filter(
+      (l) => (!l.meta || !l.curveData) && !attempted.has(l.curve.toLowerCase()));
+    if (pending.length === 0) break;
+    for (const l of pending) {
+      attempted.add(l.curve.toLowerCase());
+      while (state.view === "detail") {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (l.meta && l.curveData) continue;
+      try {
+        const [meta, curveData] = await Promise.all([
+          getTokenMeta(l.token),
+          getCurveFull(l.curve),
+        ]);
+        l.meta = meta;
+        l.curveData = curveData;
+        l.price = priceFromSqrtPrice(l.curveData.state.sqrtPrice, l.meta.decimals, 18);
+      } catch (err) {
+        l.loadError = friendlyErrorMessage(err);
+      }
+      renderDiscoverDebounced();
+      refreshSwapLive();
+      await new Promise((r) => setTimeout(r, 150));
     }
-    if (l.meta && l.curveData) continue;
-    try {
-      const [meta, curveData] = await Promise.all([
-        getTokenMeta(l.token),
-        getCurveFull(l.curve),
-      ]);
-      l.meta = meta;
-      l.curveData = curveData;
-      l.price = priceFromSqrtPrice(l.curveData.state.sqrtPrice, l.meta.decimals, 18);
-    } catch (err) {
-      l.loadError = friendlyErrorMessage(err);
-    }
-    renderDiscoverDebounced();
-    refreshSwapLive();
-    await new Promise((r) => setTimeout(r, 150));
   }
   void loadDayStats();
 }
@@ -1336,7 +1397,13 @@ function insertOptimisticLaunch(l: {
   renderDiscover();
 }
 
+let refreshLaunchesRunning = false;
+
 async function refreshLaunches(): Promise<void> {
+  // Guard in-flight (bug hunt 2026-12-02): dua scan bulk
+  // bersamaan menggandakan kerja dan bisa memundurkan marker.
+  if (refreshLaunchesRunning) return;
+  refreshLaunchesRunning = true;
   try {
     state.scanStatus = "scanning…";
     renderDiscover();
@@ -1359,6 +1426,9 @@ async function refreshLaunches(): Promise<void> {
     }
     state.launches = [...byCurve.values()].sort((a, b) => Number(b.blockNumber - a.blockNumber));
     saveLaunchCache(state.launches, latest);
+    if (launchScannedTo === null || latest > launchScannedTo) {
+      launchScannedTo = latest;
+    }
     state.scanStatus = `scanned to block ${latest.toString()}`;
     renderDiscover();
     refreshSwapLive();
@@ -1367,6 +1437,8 @@ async function refreshLaunches(): Promise<void> {
     state.scanStatus = "scan failed";
     renderDiscover();
     showError($("#launch-count"), err);
+  } finally {
+    refreshLaunchesRunning = false;
   }
 }
 
@@ -1408,8 +1480,14 @@ async function loadHoldings(account: Address): Promise<void> {
       const meta = await getTokenMeta(key as Address);
       h.decimals = meta.decimals;
       h.symbol = meta.symbol;
-    } catch { /* keep the fallback */ }
+    } catch {
+      // Decimals tidak terbaca: tandai -1 supaya UI menampilkan
+      // "—", bukan saldo salah skala 10^9x (bug hunt 2026-12-02).
+      h.decimals = -1;
+    }
   }
+  // Akun bisa sudah ganti selama loading (bug hunt 2026-12-02).
+  if (state.account?.toLowerCase() !== account.toLowerCase()) return;
   state.holdings = fresh;
   state.holdingsFor = account;
 }
@@ -1543,7 +1621,7 @@ async function renderProfile(): Promise<void> {
         const r = el("div", "row hold-row");
         r.style.cursor = "pointer";
         r.appendChild(el("span", "k", h.symbol));
-        r.appendChild(el("span", "v", `${fmtAmount(h.balance, h.decimals)} ${h.symbol}`));
+        r.appendChild(el("span", "v", h.decimals < 0 ? "—" : `${fmtAmount(h.balance, h.decimals)} ${h.symbol}`));
         r.onclick = () => {
           const launch = state.launches.find((x) => x.token.toLowerCase() === token);
           if (launch) { state.detailCurve = launch.curve; showView("detail"); void renderDetail(launch.curve); }
@@ -1616,6 +1694,13 @@ async function getDetailChartData(l: EnrichedLaunch): Promise<ChartData> {
   const p = scanCurveChart(l.curve, l.blockNumber, l.meta!.decimals, l.price ?? "0")
     .then((data) => {
       chartCache.set(key, { at: Date.now(), data });
+      // Batasi cache: riwayat trade penuh per token tidak boleh
+      // menumpuk seumur sesi (bug hunt 2026-12-02).
+      while (chartCache.size > 20) {
+        const oldest = chartCache.keys().next().value;
+        if (oldest === undefined) break;
+        chartCache.delete(oldest);
+      }
       chartInflight.delete(key);
       return data;
     })
@@ -1777,8 +1862,8 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
       }
       const first = candles[0].open;
       const last = candles[candles.length - 1].close;
-      const low = Math.min(...candles.map((c) => c.low));
-      const high = Math.max(...candles.map((c) => c.high));
+      let low = Infinity, high = -Infinity;
+      for (const c of candles) { if (c.low < low) low = c.low; if (c.high > high) high = c.high; }
       const change = first > 0 ? ((last - first) / first) * 100 : 0;
       currentLabel.textContent = `${valueWord} ${formatPriceShort(last)} ${unit}`;
       const stats: Array<[string, string, string?]> = [
@@ -1953,8 +2038,9 @@ function toggleSwapMenu(): void {
     if (search) search.value = "";
     fillSwapMenu("");
     menu.classList.remove("hidden");
-    const btn = document.querySelector<HTMLButtonElement>(".swap-token-btn");
-    if (btn) btn.setAttribute("aria-expanded", "true");
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(".swap-token-btn")) {
+      btn.setAttribute("aria-expanded", "true");
+    }
     search?.focus();
   } else {
     closeSwapMenu();
@@ -2098,17 +2184,20 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   }
 
   async function refreshBalRow(): Promise<void> {
+    const dir = direction;
     try {
-      if (direction === "buy") {
+      if (dir === "buy") {
         balVal.textContent = `${fmtAmount(state.wethBalance, 18)} WETH`;
       } else {
         if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
         // Selalu baca segar: cache selamanya menampilkan saldo
         // sebelum trade sesudah sell berhasil (bug hunt 2026-12-02).
         tokenBalance = await getTokenBalance(l.token, state.account);
+        // Arah bisa sudah flip selama await (bug hunt 2026-12-02).
+        if (direction !== dir) return;
         balVal.textContent = `${fmtAmount(tokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
-    } catch { balVal.textContent = "Could not load balance."; }
+    } catch { if (direction === dir) balVal.textContent = "Could not load balance."; }
   }
 
   function setDirection(dir: "buy" | "sell"): void {
@@ -2138,6 +2227,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
     // tidak boleh menimpa quote untuk amount terbaru.
     const seq = ++quoteSeq;
     lastPlan = null;
+    lastAmountIn = 0n;
     hasQuote = false;
     execBtn.textContent = idleLabel(direction);
     const raw = amountInput.value.trim();
@@ -2341,6 +2431,7 @@ function tradePanel(l: EnrichedLaunch): HTMLElement {
         // the chart panel, so it shows the new point — the "Swap confirmed"
         // message lives in the modal, not on the page.
         chartCache.delete(l.curve.toLowerCase());
+        holdersCache.delete(l.token.toLowerCase());
         const oldChart = document.querySelector(".chart-panel");
         if (oldChart) oldChart.replaceWith(chartPanel(l));
       },
@@ -2508,15 +2599,17 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   }
 
   async function refreshPoolBalRow(): Promise<void> {
+    const dir = direction;
     try {
-      if (direction === "buy") {
+      if (dir === "buy") {
         balVal.textContent = `${fmtAmount(state.ethBalance, 18)} ETH`;
       } else {
         if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
         poolTokenBalance = await getTokenBalance(l.token, state.account);
+        if (direction !== dir) return;
         balVal.textContent = `${fmtAmount(poolTokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
-    } catch { balVal.textContent = "Could not load balance."; }
+    } catch { if (direction === dir) balVal.textContent = "Could not load balance."; }
   }
 
   function setDirection(dir: "buy" | "sell"): void {
@@ -2549,6 +2642,10 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
     const seq = ++quoteSeq;
     lastPlan = null;
     lastPartial = null;
+    // Reset pasangan (amount, minOut): exec tidak boleh membaca
+    // minOut basi untuk amount baru (bug hunt 2026-12-02).
+    lastMinOut = 0n;
+    lastAmountIn = 0n;
     hasQuote = false;
     execBtn.textContent = idleLabel(direction);
     const raw = amountInput.value.trim();
@@ -2650,7 +2747,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   execBtn.onclick = async () => {
     resultBox.innerHTML = "";
     if (!state.account) { resultBox.appendChild(el("div", "error", "Connect a wallet first.")); return; }
-    if (lastAmountIn === 0n) { resultBox.appendChild(el("div", "error", "Enter an amount and wait for the quote first.")); return; }
+    if (!hasQuote || lastAmountIn === 0n) { resultBox.appendChild(el("div", "error", "Enter an amount and wait for the quote first.")); return; }
     try {
       if (direction === "buy") {
         // Pool buys used to execute with no review at all — now they get the
@@ -2785,6 +2882,8 @@ function poolTradePanel(l: EnrichedLaunch, pool: Address): HTMLElement {
     onExecuted: async () => {
       await refreshBalances();
       renderWallet();
+      chartCache.delete(l.curve.toLowerCase());
+      holdersCache.delete(l.token.toLowerCase());
     },
   }).element);
   return wrap;
@@ -2988,8 +3087,9 @@ function openSwap(l: EnrichedLaunch): void {
 function closeSwapMenu(): void {
   const menu = document.querySelector(".swap-menu");
   if (menu) menu.classList.add("hidden");
-  const btn = document.querySelector<HTMLButtonElement>(".swap-token-btn");
-  if (btn) btn.setAttribute("aria-expanded", "false");
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(".swap-token-btn")) {
+    btn.setAttribute("aria-expanded", "false");
+  }
 }
 
 /** Refresh the selector button in place (price/mcap as enrichment lands). */
@@ -3066,7 +3166,10 @@ function fillSwapMenu(q: string): void {
     return hay.includes(query);
   });
   if (state.launches.length === 0) {
-    list.appendChild(el("div", "empty", "Loading launches…"));
+    // Bedakan "masih loading" vs "sudah selesai tapi kosong"
+    // (bug hunt 2026-12-02).
+    const stillLoading = state.scanStatus.startsWith("scanning") || state.scanStatus === "idle";
+    list.appendChild(el("div", "empty", stillLoading ? "Loading launches…" : "No launches yet."));
     return;
   }
   if (items.length === 0) {
@@ -3123,6 +3226,18 @@ function renderSwapForm(): void {
     slot.dataset.state = "loading";
     slot.appendChild(swapSelectorEl().wrap);
     refreshSwapSelector();
+    // Meta yang gagal dimuat permanen tidak boleh jadi skeleton
+    // selamanya: tampilkan error + retry (bug hunt 2026-12-02).
+    if (l.loadError) {
+      slot.appendChild(el("div", "error", `Failed to load this launch: ${l.loadError}`));
+      const retryBtn = el("button", "btn", "Retry") as HTMLButtonElement;
+      retryBtn.onclick = () => {
+        l.loadError = undefined;
+        void enrichLaunches().then(() => renderSwapForm());
+      };
+      slot.appendChild(retryBtn);
+      return;
+    }
     const sk = el("div", "skeleton");
     sk.style.height = "220px";
     slot.appendChild(sk);
@@ -3145,6 +3260,8 @@ function renderSwapForm(): void {
       l.price = priceFromSqrtPrice(fresh.state.sqrtPrice, l.meta!.decimals, 18);
       renderDiscover();
       refreshSwapSelector();
+      chartCache.delete(l.curve.toLowerCase());
+      holdersCache.delete(l.token.toLowerCase());
     },
   };
   if (status === 1) {
@@ -3398,6 +3515,7 @@ function detailTabs(
     { id: "tech", label: "Tech sheet" },
   ] as const;
   let active: (typeof tabs)[number]["id"] = "trades";
+  let tabRun = 0;
   const btns = new Map<string, HTMLButtonElement>();
   for (const t of tabs) {
     const b = el("button", `btn seg-btn${t.id === active ? " active" : ""}`, t.label) as HTMLButtonElement;
@@ -3413,13 +3531,16 @@ function detailTabs(
   wrap.appendChild(body);
 
   async function loadTab(): Promise<void> {
+    // Run token: klik tab aktif dua kali tidak boleh menumpuk
+    // dua tabel (bug hunt 2026-12-02).
+    const run = ++tabRun;
     if (active === "trades") {
       body.innerHTML = "";
       body.appendChild(el("div", "muted", "Loading trades…"));
       try {
         const data = await getDetailChartData(l);
         // Tab bisa sudah pindah selama await (bug hunt 2026-12-02).
-        if (active !== "trades") return;
+        if (active !== "trades" || run !== tabRun) return;
         const trades = [...data.tradesList].sort((a, b) => Number(b.block - a.block) || b.logIndex - a.logIndex);
         body.innerHTML = "";
         if (trades.length === 0) {
@@ -3469,7 +3590,7 @@ function detailTabs(
         renderPage();
         body.appendChild(moreBtn);
       } catch (err) {
-        if (active !== "trades") return;
+        if (active !== "trades" || run !== tabRun) return;
         body.innerHTML = "";
         showError(body, err);
       }
@@ -3479,7 +3600,7 @@ function detailTabs(
       body.innerHTML = "";
       body.appendChild(el("div", "muted", "Loading holders…"));
       const res = await holdersLoad;
-      if (active !== "holders") return;
+      if (active !== "holders" || run !== tabRun) return;
       body.innerHTML = "";
       if ("error" in res) {
         showError(body, new Error(res.error));
@@ -3567,12 +3688,18 @@ let configsLoading = false;
 function renderConfigOptions(): boolean {
   const sel = $("#create-config") as HTMLSelectElement;
   const enabled = state.configs.filter((c) => c.enabled);
+  // Pertahankan pilihan user: rebuild dropdown tidak boleh
+  // me-reset config yang sudah dipilih (bug hunt 2026-12-02).
+  const prev = sel.value;
   sel.innerHTML = "";
   for (const c of enabled) {
     const opt = document.createElement("option");
     opt.value = c.configId.toString();
     opt.textContent = `Config #${c.configId.toString()} — ${c.segments.length} segment(s), ${c.config.tokenDecimals} decimals, migration ${fmtAmount(c.config.migrationQuoteThreshold, 18)} WETH`;
     sel.appendChild(opt);
+  }
+  if (prev && enabled.some((c) => c.configId.toString() === prev)) {
+    sel.value = prev;
   }
   sel.onchange = () => renderConfigInfo();
   renderConfigInfo();
@@ -3881,6 +4008,9 @@ function refreshCreateImage(): void {
   const spinner = $("#image-upload-spinner");
   const media = $("#create-preview-media");
   const rocket = document.querySelector("#dropzone-placeholder svg")?.cloneNode(true) as SVGSVGElement | undefined;
+  // Simpan <img> preview lama sebelum dibersihkan supaya bisa
+  // dipakai ulang kalau src tidak berubah (bug hunt 2026-12-02).
+  const prevMediaImg = media.querySelector<HTMLImageElement>(".preview-media-img");
   media.innerHTML = "";
   if (!img) {
     dzImg.classList.add("hidden");
@@ -3896,15 +4026,28 @@ function refreshCreateImage(): void {
     return;
   }
   dzPlaceholder.classList.add("hidden");
-  dzImg.src = img.src;
+  // src hanya diganti kalau berubah: refreshCreateImage jalan
+  // tiap keystroke dan reload gambar bikin flicker
+  // (bug hunt 2026-12-02).
+  if (dzImg.getAttribute("src") !== img.src) dzImg.src = img.src;
+  dzImg.onerror = () => {
+    dzImg.classList.add("hidden");
+    dzPlaceholder.classList.remove("hidden");
+  };
   dzImg.classList.remove("hidden");
   removeBtn.classList.remove("hidden");
-  const mediaImg = document.createElement("img");
-  mediaImg.src = img.src;
-  mediaImg.alt = "Token image preview";
-  mediaImg.className = "preview-media-img";
-  mediaImg.onerror = () => { mediaImg.remove(); if (rocket) media.appendChild(rocket); };
-  media.appendChild(mediaImg);
+  // Pakai ulang <img> preview yang sudah ada kalau src sama:
+  // refreshCreateImage jalan tiap keystroke (bug hunt 2026-12-02).
+  if (prevMediaImg && prevMediaImg.getAttribute("src") === img.src) {
+    media.appendChild(prevMediaImg);
+  } else {
+    const mediaImg = document.createElement("img");
+    mediaImg.src = img.src;
+    mediaImg.alt = "Token image preview";
+    mediaImg.className = "preview-media-img";
+    mediaImg.onerror = () => { mediaImg.remove(); if (rocket) media.appendChild(rocket); };
+    media.appendChild(mediaImg);
+  }
   if (img.kind === "file") {
     if (createImageUpload.state === "uploading") {
       status.textContent = "Uploading image…";
@@ -3963,8 +4106,13 @@ function handleCreateImageFile(file: File | undefined | null): void {
     note.className = "field-note error-text";
     return;
   }
+  // Seq diambil saat pick: FileReader yang selesai belakangan
+  // (file besar) tidak boleh menimpa pick terbaru / file yang
+  // sudah di-remove (bug hunt 2026-12-02).
+  const pickSeq = ++createImageUploadSeq;
   const reader = new FileReader();
   reader.onload = () => {
+    if (pickSeq !== createImageUploadSeq) return;
     createFile = { dataUrl: String(reader.result), fileName: file.name };
     createImageFile = file;
     createImageUpload = { state: "idle" };
@@ -3978,6 +4126,21 @@ function handleCreateImageFile(file: File | undefined | null): void {
     note.className = "field-note error-text";
   };
   reader.readAsDataURL(file);
+}
+
+/** Kosongkan form Create sesudah launch sukses: klik Launch
+ * lagi tidak boleh membuka modal dengan data identik
+ * (bug hunt 2026-12-02). */
+function resetCreateForm(): void {
+  for (const id of ["#create-name", "#create-symbol", "#create-desc",
+    "#create-link-web", "#create-link-x", "#create-link-tg", "#create-metadata"]) {
+    const input = $(id) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (input) input.value = "";
+  }
+  metadataUserSet = false;
+  lastAutoMetadata = "";
+  clearCreateImage();
+  refreshCreatePreview();
 }
 
 function clearCreateImage(): void {
@@ -4062,8 +4225,13 @@ function initCreateForm(): void {
       return;
     }
     if (!validPublicImageLink(v)) {
+      // Link invalid tidak boleh membiarkan URL lama tetap
+      // aktif di metadata (bug hunt 2026-12-02).
+      createLinkUrl = "";
       note.textContent = "That link must start with https:// or ipfs://.";
       note.className = "field-note error-text";
+      refreshCreateImage();
+      refreshMetadataURI();
       return;
     }
     createLinkUrl = v;
@@ -4186,8 +4354,11 @@ function reviewFinish(): void {
   reviewBusy = false;
   const signBtn = $("#launch-review-sign") as HTMLButtonElement;
   const cancelBtn = $("#launch-review-cancel") as HTMLButtonElement;
+  const xBtn = $("#launch-review-x") as HTMLButtonElement;
   signBtn.classList.add("hidden");
   cancelBtn.disabled = false;
+  // X harus hidup lagi sesudah sign selesai (bug hunt 2026-12-02).
+  xBtn.disabled = false;
   cancelBtn.textContent = "Close";
   cancelBtn.focus();
 }
@@ -4299,8 +4470,27 @@ async function handleCreate(): Promise<void> {
   resultBox.innerHTML = "";
   if (!state.account) { resultBox.appendChild(el("div", "error", "Connect a wallet first.")); return; }
   const account = state.account;
-  const c = selectedConfig();
+  // Upload gambar yang masih jalan tidak boleh kelewat: tx
+  // dibangun sekarang, gambar yang selesai belakangan tidak
+  // akan masuk metadata on-chain (bug hunt 2026-12-02).
+  if (createImageUpload.state === "uploading") {
+    resultBox.appendChild(el("div", "error", "Image upload still in progress — wait for it to finish, then launch."));
+    return;
+  }
+  let c = selectedConfig();
   if (!c) { resultBox.appendChild(el("div", "error", "Pick a config first.")); return; }
+  // Config + saldo dibaca ulang saat launch: snapshot boot bisa
+  // basi (fee berubah / config dimatikan) dan saldo cache bisa
+  // salah dua arah (bug hunt 2026-12-02).
+  try {
+    const fresh = await getConfig(c.configId);
+    if (!fresh.enabled) {
+      resultBox.appendChild(el("div", "error", `Config #${c.configId.toString()} is no longer enabled — pick another config.`));
+      return;
+    }
+    c = fresh;
+  } catch { /* RPC gagal: lanjut dengan snapshot yang ada */ }
+  await refreshBalances();
   const name = ($("#create-name") as HTMLInputElement).value.trim();
   const symbol = ($("#create-symbol") as HTMLInputElement).value.trim().toUpperCase();
   // Mode auto: compose ulang dari form saat launch. Field bisa
@@ -4367,7 +4557,10 @@ async function handleCreate(): Promise<void> {
         insertOptimisticLaunch({
           token: created.token,
           curve: created.curve,
-          creator: account,
+          // Creator dari receipt, bukan akun saat modal dibuka:
+          // user bisa ganti akun di wallet sebelum sign
+          // (bug hunt 2026-12-02).
+          creator: created.creator,
           configId: created.configId,
           configHash: created.configHash,
           protocolVersion: created.protocolVersion,
@@ -4390,6 +4583,7 @@ async function handleCreate(): Promise<void> {
           void renderDetail(created.curve);
         };
         m.statusBox.appendChild(openBtn);
+        resetCreateForm();
         reviewFinish();
       } catch (err) {
         reviewResetSign("Sign & create launch");
@@ -4417,6 +4611,8 @@ function showView(name: "discover" | "create" | "detail" | "profile" | "swap" | 
   for (const v of ["discover", "create", "detail", "profile", "swap", "docs"] as const) {
     $("#view-" + v).classList.toggle("hidden", v !== name);
   }
+  // View baru mulai dari atas (bug hunt 2026-12-02).
+  window.scrollTo(0, 0);
   // Discover, Create Launch, Swap, and Docs live in the nav; Profile is
   // reached from the wallet dropdown, and Detail never has an active tab.
   // The mobile hamburger items mirror the desktop tabs' active state.
@@ -4503,7 +4699,20 @@ function setupWalletListeners(): void {
   eth.on("accountsChanged", (arg) => {
     const accounts = Array.isArray(arg) ? (arg as string[]) : [];
     const next = accounts[0] as Address | undefined;
-    if (!next || next.toLowerCase() === state.account?.toLowerCase()) return;
+    if (!next) {
+      // Wallet di-lock/disconnect: jangan tampilkan akun lama
+      // sebagai terhubung (bug hunt 2026-12-02).
+      if (state.account) {
+        state.account = null;
+        state.holdings.clear();
+        state.holdingsFor = null;
+        renderWallet();
+        swapFormHandle?.refreshExecState();
+        renderDiscover();
+      }
+      return;
+    }
+    if (next.toLowerCase() === state.account?.toLowerCase()) return;
     state.account = next;
     state.holdings.clear();
     state.holdingsFor = null;
@@ -4681,7 +4890,14 @@ async function boot(): Promise<void> {
     $("#mine-toggle").classList.toggle("active", state.mineOnly);
     renderDiscover();
   };
-  $("#create-submit").onclick = () => void handleCreate();
+  $("#create-submit").onclick = () => {
+    // Guard double-click: handleCreate tidak boleh jalan dua
+    // kali bersamaan (bug hunt 2026-12-02).
+    const btn = $("#create-submit") as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    void handleCreate().finally(() => { btn.disabled = false; });
+  };
   initCreateForm();
 
   // Restore cached launches FIRST so the list paints instantly, before any
@@ -4711,6 +4927,9 @@ async function boot(): Promise<void> {
       // Not in the cache (fresh browser): one bulk scan on the separate
       // scan client finds it without touching the interactive client.
       await refreshLaunches();
+      // Scan bisa makan menit: jangan paksa pindah view kalau
+      // user sudah navigasi ke tempat lain (bug hunt 2026-12-02).
+      if (location.hash.replace(/^#\/?/, "") !== h) return;
       launch = state.launches.find((x) => x.curve.toLowerCase() === curve.toLowerCase());
     }
     if (launch) {
@@ -4732,6 +4951,7 @@ async function boot(): Promise<void> {
         // Not in the cache (fresh browser): one bulk scan on the separate
         // scan client finds it without touching the interactive client.
         await refreshLaunches();
+        if (location.hash.replace(/^#\/?/, "") !== h) return;
         launch = state.launches.find((x) => x.token.toLowerCase() === target!.toLowerCase() || x.curve.toLowerCase() === target!.toLowerCase());
       }
     }

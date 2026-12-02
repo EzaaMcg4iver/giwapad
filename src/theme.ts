@@ -24,12 +24,14 @@ export function currentTheme(): Theme {
   return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
 }
 
-export function applyTheme(theme: Theme): void {
+export function applyTheme(theme: Theme, persist = true): void {
   document.documentElement.setAttribute("data-theme", theme);
-  try {
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {
-    // Non-fatal; the theme still applies for this page load.
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Non-fatal; the theme still applies for this page load.
+    }
   }
   const button = document.querySelector<HTMLButtonElement>("#theme-toggle");
   if (button) {
@@ -41,7 +43,9 @@ export function applyTheme(theme: Theme): void {
 export function initTheme(): void {
   const param = new URLSearchParams(location.search).get("theme");
   if (param === "light" || param === "dark") {
-    applyTheme(param);
+    // Param URL hanya untuk kunjungan ini — jangan timpa
+    // preferensi tersimpan user (bug hunt 2026-12-02).
+    applyTheme(param, false);
     return;
   }
   const saved = readSavedTheme();
@@ -49,7 +53,7 @@ export function initTheme(): void {
     applyTheme(saved);
     return;
   }
-  applyTheme(window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  applyTheme(window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark", false);
 }
 
 export function toggleTheme(): void {
