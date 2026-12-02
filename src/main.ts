@@ -166,7 +166,9 @@ function hueForAddress(address: string): number {
 function tokenMonogram(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement {
   const letter = (l.meta?.symbol ?? "?").slice(0, 1).toUpperCase();
   const tile = el("div", `monogram monogram-${size}`, letter);
-  tile.style.background = `hsl(${hueForAddress(l.token)} 45% 45%)`;
+  // Lightness 35%: hue kuning-hijau di 45% kontrasnya cuma
+  // ~2.5:1 terhadap teks putih (bug hunt 2026-12-02).
+  tile.style.background = `hsl(${hueForAddress(l.token)} 45% 35%)`;
   return tile;
 }
 
@@ -490,10 +492,12 @@ function disconnectWallet(): void {
   state.wethBalance = 0n;
   state.holdings.clear();
   state.holdingsFor = null;
+  if (!reviewBusy) closeReviewModal();
   renderWallet();
   swapFormHandle?.refreshExecState();
   renderDiscover();
   if (state.view === "profile") void renderProfile();
+  if (state.view === "detail" && state.detailCurve) void renderDetail(state.detailCurve);
 }
 
 /** Close the wallet dropdown menu, if it is open. Safe to call anytime. */
@@ -530,6 +534,11 @@ function openMobileNav(): void {
 
 function renderWallet(): void {
   const box = $("#wallet-status");
+  // Jangan hancurkan menu wallet yang sedang terbuka hanya
+  // karena event latar (chainChanged/poll) — focus user hilang
+  // (bug hunt 2026-12-02).
+  const openMenu = box.querySelector(".wallet-menu:not(.hidden)");
+  if (openMenu && state.account) return;
   box.innerHTML = "";
   if (!state.account) {
     // Short "Connect" label on mobile (the full label does not fit the
@@ -1001,6 +1010,15 @@ function renderDiscover(): void {
   $("#launch-count").textContent =
     `${filteredLaunches().length} of ${count} launches · ${state.scanStatus}`;
   renderHomeStats();
+  // Rebuild grid menghancurkan elemen yang sedang keyboard-focus
+  // (poll 30s dll.) — tunda sampai focus keluar grid
+  // (bug hunt 2026-12-02).
+  const grid = $("#token-grid");
+  if (grid && document.activeElement && document.activeElement !== document.body
+      && grid.contains(document.activeElement)) {
+    renderDiscoverDebounced();
+    return;
+  }
   renderTokenGrid();
 }
 
@@ -1069,7 +1087,13 @@ function renderTokenGrid(): void {
     const metrics = el("div", "token-card-metrics");
     const mcap = launchMcap(l);
     const mcapMetric = el("div", "metric");
-    mcapMetric.appendChild(el("div", "metric-value", mcap === null ? "…" : `${formatDisplayNumber(mcap)} ETH`));
+    // Enrich gagal permanen tidak boleh tampil "…" selamanya
+    // tanpa penjelasan (bug hunt 2026-12-02).
+    const mcapText = mcap !== null ? `${formatDisplayNumber(mcap)} ETH`
+      : l.loadError ? "Load failed" : "…";
+    const mcapVal = el("div", "metric-value", mcapText);
+    if (l.loadError) mcapVal.title = l.loadError;
+    mcapMetric.appendChild(mcapVal);
     mcapMetric.appendChild(el("div", "metric-label", "Market cap"));
     metrics.appendChild(mcapMetric);
     const chg = launchChange24h(l);
@@ -1082,7 +1106,7 @@ function renderTokenGrid(): void {
     const pct = l.curveData ? l.curveData.progress.progressBps / 100 : null;
     const progressHead = el("div", "progress-head");
     progressHead.appendChild(el("span", "", "Bonding curve"));
-    progressHead.appendChild(el("span", "progress-pct", pct === null ? "…" : `${pct.toFixed(1)}%`));
+    progressHead.appendChild(el("span", "progress-pct", pct === null ? (l.loadError ? "—" : "…") : `${pct.toFixed(1)}%`));
     progress.appendChild(progressHead);
     const bar = el("div", "bar");
     const fill = el("div", "bar-fill");
@@ -1506,7 +1530,11 @@ async function renderProfile(): Promise<void> {
   if (!state.account) {
     view.appendChild(el("div", "muted", "Connect your wallet to see your launches and token holdings on GIWA Sepolia."));
     const b = el("button", "btn primary", "Connect wallet") as HTMLButtonElement;
-    b.onclick = () => void connectWallet();
+    b.onclick = () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      void connectWallet().finally(() => { b.disabled = false; });
+    };
     view.appendChild(b);
     return;
   }
@@ -1535,7 +1563,7 @@ async function renderProfile(): Promise<void> {
       ta.value = account;
       document.body.appendChild(ta);
       ta.select();
-      try { document.execCommand("copy"); done(); } catch { copyBtn.textContent = "Copy failed"; }
+      try { document.execCommand("copy"); done(); } catch { copyBtn.textContent = "Copy failed"; setTimeout(resetCopyLabel, 2000); }
       document.body.removeChild(ta);
     }
   };
@@ -1620,6 +1648,9 @@ async function renderProfile(): Promise<void> {
       for (const [token, h] of state.holdings) {
         const r = el("div", "row hold-row");
         r.style.cursor = "pointer";
+        r.tabIndex = 0;
+        r.setAttribute("role", "button");
+        r.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); r.click(); } };
         r.appendChild(el("span", "k", h.symbol));
         r.appendChild(el("span", "v", h.decimals < 0 ? "—" : `${fmtAmount(h.balance, h.decimals)} ${h.symbol}`));
         r.onclick = () => {
@@ -1815,7 +1846,10 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
   wrap.appendChild(statsBox);
   const body = el("div", "chart-body");
   const chartSkeleton = el("div", "skeleton");
-  chartSkeleton.style.height = `${CHART_HEIGHT}px`;
+  // Samakan rasio dengan SVG asli (560x220) supaya konten di
+  // bawah tidak melompat saat chart mendarat (bug hunt 2026-12-02).
+  chartSkeleton.style.aspectRatio = `${CHART_WIDTH} / ${CHART_HEIGHT}`;
+  chartSkeleton.style.width = "100%";
   body.appendChild(chartSkeleton);
   body.appendChild(el("div", "muted", "Loading chart…"));
   wrap.appendChild(body);
@@ -1827,7 +1861,15 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
       // so the shape is identical and only the axis unit changes).
       const supply = mcapSupply();
       const mcapBtn = valueSeg.buttons.get("mcap");
-      if (mcapBtn) mcapBtn.disabled = supply === null;
+      if (mcapBtn) {
+        mcapBtn.disabled = supply === null;
+        // Tombol mcap yang ter-disable tidak boleh tetap terlihat
+        // aktif sementara chart menggambar price (bug hunt 2026-12-02).
+        if (supply === null && chartValue === "mcap") {
+          chartValue = "price";
+          for (const [v, bb] of valueSeg.buttons) bb.classList.toggle("active", v === "price");
+        }
+      }
       const useMcap = chartValue === "mcap" && supply !== null;
       const scale = useMcap ? supply : 1;
       const unit = useMcap ? "ETH" : "WETH";
@@ -1964,11 +2006,15 @@ function uniSwapShell(args: {
     gear.type = "button";
     gear.title = "Slippage settings";
     gear.setAttribute("aria-label", "Slippage settings");
+    gear.setAttribute("aria-expanded", "false");
     const slipRow = el("div", "uni-slip-row hidden");
     slipRow.appendChild(el("span", "", "Slippage tolerance"));
     slipRow.appendChild(args.slipInput);
     slipRow.appendChild(el("span", "", "%"));
-    gear.onclick = () => slipRow.classList.toggle("hidden");
+    gear.onclick = () => {
+      slipRow.classList.toggle("hidden");
+      gear.setAttribute("aria-expanded", String(!slipRow.classList.contains("hidden")));
+    };
     toolbar.appendChild(gear);
     root.append(toolbar, slipRow);
   }
@@ -2240,6 +2286,16 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
       refreshExecState();
       return;
     }
+    if (!Number.isFinite(Number(raw))) {
+      quoteBox.textContent = "Invalid amount — use digits and a dot, e.g. 0.01";
+      refreshExecState();
+      return;
+    }
+    if (!Number.isFinite(Number(raw))) {
+      quoteBox.textContent = "Invalid amount — use digits and a dot, e.g. 0.01";
+      refreshExecState();
+      return;
+    }
     try {
       const decimals = direction === "buy" ? 18 : l.meta!.decimals;
       const amountIn = parseUnits(raw, decimals);
@@ -2288,6 +2344,13 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   }
   let quoteTimer: ReturnType<typeof setTimeout> | null = null;
   amountInput.oninput = () => {
+    // Quote lama langsung tidak valid begitu amount berubah:
+    // exec di jendela debounce tidak boleh memakai amount basi
+    // (bug hunt 2026-12-02).
+    quoteSeq++;
+    hasQuote = false;
+    lastAmountIn = 0n;
+    refreshExecState();
     if (quoteTimer) clearTimeout(quoteTimer);
     quoteTimer = setTimeout(() => void updateQuote(), 250);
   };
@@ -2317,7 +2380,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
               await refreshBalances();
               renderWallet();
               resultBox.appendChild(el("div", "ok", "Wrapped. You can now get a fresh quote."));
-            } catch (err) { showError(resultBox, err); }
+            } catch (err) { wrapBtn.disabled = false; showError(resultBox, err); }
           };
           resultBox.appendChild(wrapBtn);
         } else {
@@ -2326,12 +2389,15 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
         resetExec();
         return;
       }
-      const plan = await planCurveSwap(l.curve!, lastAmountIn, direction === "sell", state.slippageBps, state.account);
+      // Snapshot arah+amount saat klik: flip/edit selama await
+      // tidak boleh mengubah plan yang sedang dibangun
+      // (bug hunt 2026-12-02).
+      const plan = await planCurveSwap(l.curve!, needed, !isBuy, state.slippageBps, state.account);
       lastPlan = plan;
-      const outDec = direction === "buy" ? l.meta!.decimals : 18;
-      const outSym = direction === "buy" ? baseSymbol : quoteSymbol;
-      const inSym = direction === "buy" ? quoteSymbol : baseSymbol;
-      const inDec = direction === "buy" ? 18 : l.meta!.decimals;
+      const outDec = isBuy ? l.meta!.decimals : 18;
+      const outSym = isBuy ? baseSymbol : quoteSymbol;
+      const inSym = isBuy ? quoteSymbol : baseSymbol;
+      const inDec = isBuy ? 18 : l.meta!.decimals;
       const m = openReviewModal({
         signLabel: "Sign & execute in wallet",
         onClose: () => {
@@ -2339,7 +2405,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
           resetExec();
         },
       });
-      m.body.appendChild(reviewRow("You pay", `${fmtAmount(lastAmountIn, inDec)} ${inSym}`));
+      m.body.appendChild(reviewRow("You pay", `${fmtAmount(needed, inDec)} ${inSym}`));
       m.body.appendChild(reviewRow("You receive (min)", `${fmtAmount(plan.quote.minimumAmountOut, outDec)} ${outSym}`));
       m.body.appendChild(reviewRow("Fee", `${fmtAmount(plan.quote.fee, inDec)} ${inSym}`));
       m.body.appendChild(reviewRow("Fill", plan.quote.fillKind));
@@ -2740,6 +2806,11 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   }
   let quoteTimer: ReturnType<typeof setTimeout> | null = null;
   amountInput.oninput = () => {
+    quoteSeq++;
+    hasQuote = false;
+    lastAmountIn = 0n;
+    lastMinOut = 0n;
+    refreshExecState();
     if (quoteTimer) clearTimeout(quoteTimer);
     quoteTimer = setTimeout(() => void updateQuote(), 250);
   };
@@ -2792,23 +2863,26 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
       // Sell: plan first (approvals show in the modal), then execute.
       execBtn.disabled = true;
       execBtn.textContent = "Building plan…";
+      // Snapshot amount+partial saat klik (bug hunt 2026-12-02).
+      const sellAmount = lastAmountIn;
+      const sellPartial = lastPartial;
       const bal = await getTokenBalance(l.token, state.account);
-      if (bal < lastAmountIn) {
+      if (bal < sellAmount) {
         resultBox.appendChild(el("div", "error", `Your ${l.meta!.symbol} balance (${fmtAmount(bal, l.meta!.decimals)}) is less than the sell amount.`));
         resetExec();
         return;
       }
-      const plan = lastPartial
-        ? await planPoolSwapPartial(pool, l.token, lastAmountIn, state.slippageBps, state.account)
-        : await planPoolSwap(pool, l.token, lastAmountIn, state.slippageBps, state.account);
+      const plan = sellPartial
+        ? await planPoolSwapPartial(pool, l.token, sellAmount, state.slippageBps, state.account)
+        : await planPoolSwap(pool, l.token, sellAmount, state.slippageBps, state.account);
       lastPlan = plan;
       const m = openReviewModal({
         signLabel: "Sign & execute in wallet",
         onClose: () => { lastPlan = null; resetExec(); },
       });
-      m.body.appendChild(reviewRow(lastPartial ? "You pay (max)" : "You pay", `${fmtAmount(lastAmountIn, l.meta!.decimals)} ${l.meta!.symbol}`));
+      m.body.appendChild(reviewRow(sellPartial ? "You pay (max)" : "You pay", `${fmtAmount(sellAmount, l.meta!.decimals)} ${l.meta!.symbol}`));
       m.body.appendChild(reviewRow("You receive (min)", `${fmtAmount(plan.quote.minimumAmountOut, 18)} WETH`));
-      if (lastPartial) m.body.appendChild(reviewRow("Unfilled (stays in wallet)", `${fmtAmount(lastPartial.left, l.meta!.decimals)} ${l.meta!.symbol}`));
+      if (sellPartial) m.body.appendChild(reviewRow("Unfilled (stays in wallet)", `${fmtAmount(sellPartial.left, l.meta!.decimals)} ${l.meta!.symbol}`));
       m.body.appendChild(reviewRow("To (pool)", reviewAddrValue(pool)));
       if (plan.approvals.length > 0) {
         m.body.appendChild(reviewRow("Approvals needed", plan.approvals.map((a) => `${shortAddr(a.token)} → ${shortAddr(a.spender)}`).join(", ")));
@@ -3239,7 +3313,7 @@ function renderSwapForm(): void {
       return;
     }
     const sk = el("div", "skeleton");
-    sk.style.height = "220px";
+    sk.style.height = "380px";
     slot.appendChild(sk);
     slot.appendChild(el("div", "muted", "Loading launch data from chain…"));
     return;
@@ -3385,6 +3459,9 @@ async function renderDetail(curve: string): Promise<void> {
       if (run !== detailRun) return;
       loadingBox.remove();
       view.appendChild(el("div", "error", `Failed to load: ${friendlyErrorMessage(err)}`));
+      const retryBtn = el("button", "btn", "Retry") as HTMLButtonElement;
+      retryBtn.onclick = () => void renderDetail(curve);
+      view.appendChild(retryBtn);
       return;
     }
     if (run !== detailRun) return;
@@ -3410,7 +3487,8 @@ async function renderDetail(curve: string): Promise<void> {
   titleRow.appendChild(el("div", "detail-symbol", `$${meta.symbol}`));
   titleRow.appendChild(el("span", `badge status-${st.status}`, curveStatusLabel(st.status)));
   names.appendChild(titleRow);
-  names.appendChild(el("div", "muted", meta.name));
+  const nameEl = el("div", "muted detail-name", meta.name);
+  names.appendChild(nameEl);
   const addrRow = el("div", "detail-addr-row");
   addrRow.appendChild(el("span", "addr", shortAddr(l.token)));
   const copyBtn = el("button", "btn text", "Copy") as HTMLButtonElement;
@@ -3419,7 +3497,7 @@ async function renderDetail(curve: string): Promise<void> {
       await navigator.clipboard.writeText(l.token);
       copyBtn.textContent = "Copied ✓";
       setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
-    } catch { copyBtn.textContent = "Copy failed"; }
+    } catch { copyBtn.textContent = "Copy failed"; setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000); }
   };
   addrRow.appendChild(copyBtn);
   const expLink = explorerLink(l.token, "Explorer");
@@ -3470,7 +3548,7 @@ async function renderDetail(curve: string): Promise<void> {
           .reduce((s, t) => s + (t.baseForQuote ? Number(t.amountOut) : Number(t.amountIn)) / 1e18, 0);
         volValue.textContent = `${formatDisplayNumber(vol)} ETH`;
       })
-      .catch(() => { /* keep "…" */ });
+      .catch(() => { if (volValue) volValue.textContent = "—"; });
   }
   void holdersLoad.then((res) => {
     if (!holdersValue) return;
@@ -3617,7 +3695,7 @@ function detailTabs(
       body.appendChild(el("div", "muted", `${res.count} holder${res.count === 1 ? "" : "s"} (curve contract excluded)`));
       const scroll = el("div", "table-scroll");
       const table = document.createElement("table");
-      table.className = "trades-table";
+      table.className = "trades-table holders-table";
       const thead = document.createElement("thead");
       const headRow = document.createElement("tr");
       for (const h of ["Holder", "Balance"]) {
@@ -3663,7 +3741,10 @@ function detailTabs(
       ["Quote reserve", `${fmtAmount(st.quoteReserve, 18)} WETH`],
       ["Migration target", `${fmtAmount(cf.progress.target, 18)} WETH raised`],
       ["Fee vault", explorerLink(st.feeVault)],
-      ["Metadata URI", l.metadataURI || "(empty)"],
+      // URI data: base64 sampai 2048 byte tidak boleh di-dump
+      // mentah — pakai widget ringkas yang sama dengan modal
+      // review (bug hunt 2026-12-02).
+      ["Metadata URI", l.metadataURI ? metadataUriWidget(l.metadataURI) : "(empty)"],
     ];
     if (st.status === 3) rows.push(["Canonical pool", explorerLink(st.canonicalPool)]);
     for (const [k, v] of rows) {
@@ -3962,6 +4043,10 @@ function refreshMetadataURI(): void {
     return;
   }
   if (utf8Bytes(composed) > MAX_METADATA_URI_BYTES) {
+    // Field harus menampilkan URI yang sebenarnya (yang terlalu
+    // panjang), bukan URI lama yang lebih pendek (bug hunt 2026-12-02).
+    field.value = composed;
+    lastAutoMetadata = composed;
     note.textContent = `Metadata too long (${utf8Bytes(composed)}/${MAX_METADATA_URI_BYTES} bytes) — shorten the description or links, or paste a hosted metadata URI.`;
     note.className = "field-note error-text";
     return;
@@ -4033,6 +4118,13 @@ function refreshCreateImage(): void {
   dzImg.onerror = () => {
     dzImg.classList.add("hidden");
     dzPlaceholder.classList.remove("hidden");
+    // Link mati tidak boleh tetap tampil "linked" tanpa
+    // peringatan (bug hunt 2026-12-02).
+    if (img.kind === "link") {
+      status.textContent = "link failed to load";
+      note.textContent = "That image link could not be loaded — check the URL, or the launch will embed a dead link.";
+      note.className = "field-note warn-text";
+    }
   };
   dzImg.classList.remove("hidden");
   removeBtn.classList.remove("hidden");
@@ -4210,9 +4302,13 @@ function initCreateForm(): void {
     e.stopPropagation();
     if (createImageFile && !createLinkUrl) void autoUploadCreateImage(createImageFile);
   });
-  $("#create-paste-link-toggle").addEventListener("click", () => {
+  const pasteToggle = $("#create-paste-link-toggle") as HTMLButtonElement;
+  pasteToggle.setAttribute("aria-expanded", "false");
+  pasteToggle.setAttribute("aria-controls", "create-link-wrap");
+  pasteToggle.addEventListener("click", () => {
     const wrap = $("#create-link-wrap");
     wrap.classList.toggle("hidden");
+    pasteToggle.setAttribute("aria-expanded", String(!wrap.classList.contains("hidden")));
     if (!wrap.classList.contains("hidden")) ($("#create-image-link") as HTMLInputElement).focus();
   });
   ($("#create-image-link") as HTMLInputElement).addEventListener("input", () => {
@@ -4310,6 +4406,12 @@ function openReviewModal(opts: { signLabel: string; onClose?: () => void }): Rev
     if (items.length === 0) return;
     const first = items[0];
     const last = items[items.length - 1];
+    // Focus di luar dialog (mis. sesudah tombol Sign di-disable
+    // saat busy → focus jatuh ke body) harus ditarik balik ke
+    // dalam modal, bukan lolos ke halaman di belakang overlay
+    // (bug hunt 2026-12-02).
+    const inside = document.activeElement instanceof Node && dlg.contains(document.activeElement);
+    if (!inside) { e.preventDefault(); (e.shiftKey ? last : first).focus(); return; }
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   };
@@ -4340,6 +4442,9 @@ function closeReviewModal(): void {
 /** Sign started: lock the dialog (no dismiss) and show the waiting state. */
 function reviewBeginSign(): void {
   reviewBusy = true;
+  // Baris status percobaan sign sebelumnya tidak boleh menumpuk
+  // (bug hunt 2026-12-02).
+  $("#launch-review-status").innerHTML = "";
   const signBtn = $("#launch-review-sign") as HTMLButtonElement;
   const cancelBtn = $("#launch-review-cancel") as HTMLButtonElement;
   const xBtn = $("#launch-review-x") as HTMLButtonElement;
@@ -4604,6 +4709,9 @@ async function handleCreate(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function showView(name: "discover" | "create" | "detail" | "profile" | "swap" | "docs"): void {
+  // Selama sign in-flight, view tidak boleh pindah di bawah
+  // modal yang masih terbuka (bug hunt 2026-12-02).
+  if (reviewBusy) return;
   // A view change dismisses the review modal (e.g. "Open launch" after a
   // successful create) — its result lives in the new view, not behind it.
   closeReviewModal();
@@ -4640,6 +4748,18 @@ function scrollDocsAnchor(hash: string): void {
   const target = document.getElementById(hash);
   if (target) target.scrollIntoView();
 }
+
+// Klik ulang link TOC yang sama tidak memicu hashchange:
+// scroll manual supaya tetap berfungsi (bug hunt 2026-12-02).
+document.addEventListener("click", (e) => {
+  const a = (e.target as HTMLElement).closest?.(".docs-toc a[href^='#docs-']") as HTMLAnchorElement | null;
+  if (!a) return;
+  const target = a.getAttribute("href")!.slice(1);
+  if (location.hash.replace(/^#\/?/, "") === target) {
+    e.preventDefault();
+    scrollDocsAnchor(target);
+  }
+});
 
 async function verifyChainStatus(): Promise<void> {
   const statusEl = $("#chain-status");
@@ -4706,9 +4826,13 @@ function setupWalletListeners(): void {
         state.account = null;
         state.holdings.clear();
         state.holdingsFor = null;
+        if (!reviewBusy) closeReviewModal();
         renderWallet();
         swapFormHandle?.refreshExecState();
         renderDiscover();
+        // Panel trade detail tidak boleh menampilkan saldo akun
+        // lama sesudah disconnect (bug hunt 2026-12-02).
+        if (state.view === "detail" && state.detailCurve) void renderDetail(state.detailCurve);
       }
       return;
     }
@@ -4716,6 +4840,11 @@ function setupWalletListeners(): void {
     state.account = next;
     state.holdings.clear();
     state.holdingsFor = null;
+    // Modal review yang terbuka dibangun untuk akun lama:
+    // tutup supaya user tidak sign tx dengan pengirim yang
+    // diam-diam berubah (bug hunt 2026-12-02). Kalau sign
+    // sedang in-flight, modal dibiarkan (hasilnya di sana).
+    if (!reviewBusy) closeReviewModal();
     void refreshBalances().then(() => {
       renderWallet();
       swapFormHandle?.refreshExecState();
@@ -4896,7 +5025,13 @@ async function boot(): Promise<void> {
     const btn = $("#create-submit") as HTMLButtonElement;
     if (btn.disabled) return;
     btn.disabled = true;
-    void handleCreate().finally(() => { btn.disabled = false; });
+    // Feedback selama RPC pra-modal (bug hunt 2026-12-02).
+    const origLabel = btn.textContent;
+    btn.textContent = "Preparing…";
+    void handleCreate().finally(() => {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    });
   };
   initCreateForm();
 
@@ -4936,6 +5071,12 @@ async function boot(): Promise<void> {
       state.detailCurve = launch.curve;
       showView("detail");
       void renderDetail(launch.curve);
+    } else {
+      // Deep link ke launch yang tidak ada: jangan diam saja
+      // (bug hunt 2026-12-02).
+      showView("discover");
+      const countEl = $("#launch-count");
+      countEl.textContent = `Launch ${shortAddr(curve)} not found — it may not exist on GIWA Sepolia.`;
     }
   };
   // Deep link: #swap/<token-or-curve> opens Swap with that token preselected.

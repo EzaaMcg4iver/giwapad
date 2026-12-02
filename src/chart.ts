@@ -25,7 +25,9 @@ const DAYS_PER_WEEK = 7;
 /** Chart canvas size and padding (px, SVG viewBox units). */
 export const CHART_WIDTH = 560;
 export const CHART_HEIGHT = 220;
-const CHART_PADDING = { left: 58, right: 10, top: 12, bottom: 26 } as const;
+// Padding kiri 72: label mcap besar ("1,234,567.89") tidak
+// terpotong di tepi SVG (bug hunt 2026-12-02).
+const CHART_PADDING = { left: 72, right: 10, top: 12, bottom: 26 } as const;
 const CHART_GRID_LINES = 4;
 
 /** Compact price label — the shared display formatter (never e-notation). */
@@ -96,7 +98,7 @@ export function buildChartSvg(
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const v of xs) { if (v < x0) x0 = v; if (v > x1) x1 = v; }
   for (const v of ys) { if (v < y0) y0 = v; if (v > y1) y1 = v; }
-  if (x1 === x0) x1 = x0 + 1;
+  if (x1 === x0) { x0 -= 1; x1 += 1; }
   if (y1 === y0) {
     const d = Math.abs(y0) * 0.05 || 1;
     y0 -= d;
@@ -264,7 +266,9 @@ export function buildCandleSvg(
   const xs = candles.map((c) => c.timeMs);
   let x0 = Infinity, x1 = -Infinity;
   for (const v of xs) { if (v < x0) x0 = v; if (v > x1) x1 = v; }
-  if (x1 === x0) x1 = x0 + 1;
+  // Satu candle: pusatkan di tengah kanvas, jangan tempel di
+  // tepi kiri (bug hunt 2026-12-02).
+  if (x1 === x0) { x0 -= 1; x1 += 1; }
   const allPrices = candles.flatMap((c) => [c.high, c.low]);
   let yMin = Infinity, yMax = -Infinity;
   for (const v of allPrices) { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }
@@ -273,7 +277,17 @@ export function buildCandleSvg(
     yMin -= d;
     yMax += d;
   }
-  const log = opts.log === true && yMin > 0;
+  // Log: harga 0 (pembulatan harga sangat kecil) tidak boleh
+  // mematikan mode log diam-diam — pakai min positif terkecil
+  // sebagai lantai (bug hunt 2026-12-02).
+  let logFloor = yMin;
+  if (opts.log === true && yMin <= 0) {
+    let minPos = Infinity;
+    for (const v of allPrices) { if (v > 0 && v < minPos) minPos = v; }
+    if (minPos !== Infinity) logFloor = minPos;
+  }
+  const log = opts.log === true && logFloor > 0;
+  if (log) yMin = logFloor;
   const toY = (v: number): number => (log ? Math.log10(v) : v);
   let ly0 = toY(yMin);
   let ly1 = toY(yMax);
