@@ -727,6 +727,7 @@ body.bg-blobs #bg-blobs { display: block; }
    overflow at any width. */
 @media (max-width: 1150px) {
   .topbar { flex-wrap: wrap; }
+  .docs h2, .how-it-works { scroll-margin-top: 132px; }
 }
 
 @media (max-width: 900px) {

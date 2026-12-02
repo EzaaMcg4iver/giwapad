@@ -41,6 +41,28 @@ export function errorText(err: unknown): string {
   if (typeof err === "string") return err;
   if (err == null) return "";
   if (typeof err === "number" || typeof err === "boolean" || typeof err === "bigint") return String(err);
+  // Alasan revert kontrak (custom error / Error(string)) ada di
+  // metaMessages / data.message / cause yang lebih dalam — cari
+  // itu dulu supaya user tidak cuma melihat "reverted" generik
+  // (bug hunt 2026-12-02).
+  let revertReason = "";
+  walkCauses(err, (cur) => {
+    const e = cur as { metaMessages?: unknown; data?: { message?: unknown; errorName?: unknown }; errorName?: unknown };
+    if (Array.isArray(e.metaMessages)) {
+      for (const m of e.metaMessages) {
+        if (typeof m === "string" && m.trim().length > 0 && !/reverted/i.test(m)) {
+          revertReason = m;
+          return true;
+        }
+      }
+    }
+    const dm = e.data?.message;
+    if (typeof dm === "string" && dm.trim().length > 0) { revertReason = dm; return true; }
+    const en = e.data?.errorName ?? e.errorName;
+    if (typeof en === "string" && en.trim().length > 0) { revertReason = en; return true; }
+    return false;
+  });
+  if (revertReason) return revertReason;
   let found = "";
   walkCauses(err, (cur) => {
     const e = cur as { message?: unknown; shortMessage?: unknown; details?: unknown; reason?: unknown };
@@ -83,7 +105,7 @@ export function isRateLimitError(err: unknown): boolean {
 export function isUnknownChainError(err: unknown): boolean {
   if (providerErrorCode(err) === 4902) return true;
   const text = errorText(err);
-  return /unrecognized chain|unknown chain|chain .*not (found|added|recognized|exist)|does not exist|no chain with id|chain id .*not/i.test(text);
+  return /unrecognized chain|unknown chain|chain .*not (found|added|recognized|exist)|no chain with id|chain id .*not/i.test(text);
 }
 
 /**
@@ -99,6 +121,12 @@ export function friendlyErrorMessage(err: unknown): string {
   const raw = errorText(err);
   if (/no injected wallet|window\.ethereum/i.test(raw)) {
     return "No wallet found. Install a wallet extension, or open this page in a wallet browser.";
+  }
+  // Timeout sesudah broadcast (waitForTransactionReceipt) beda
+  // dengan RPC lambat biasa: tx mungkin tetap landed — jangan
+  // suruh sign ulang (bug hunt 2026-12-02).
+  if (/timed out while waiting for transaction|waitForTransactionReceipt/i.test(raw)) {
+    return "Transaction sent but confirmation timed out — check the explorer before retrying, it may still land.";
   }
   if (/timed out|timeout/i.test(raw)) return "RPC is slow, try again.";
   if (/wallet_switchEthereumChain|switch.*chain/i.test(raw)) {

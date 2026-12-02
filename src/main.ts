@@ -164,7 +164,8 @@ function hueForAddress(address: string): number {
 
 /** Token monogram tile: first symbol letter on a deterministic hue. No image invented. */
 function tokenMonogram(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement {
-  const letter = (l.meta?.symbol ?? "?").slice(0, 1).toUpperCase();
+  const sym = l.meta?.symbol?.trim() ? l.meta.symbol : "?";
+  const letter = (Array.from(sym)[0] ?? "?").toUpperCase();
   const tile = el("div", `monogram monogram-${size}`, letter);
   // Lightness 35%: hue kuning-hijau di 45% kontrasnya cuma
   // ~2.5:1 terhadap teks putih (bug hunt 2026-12-02).
@@ -174,11 +175,14 @@ function tokenMonogram(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement
 
 /** Resolve a launch's metadata image (if its metadataURI points at one); null otherwise. */
 const imageCache = new Map<string, string | null>();
+const imageNullAt = new Map<string, number>();
 const imageInFlight = new Map<string, Promise<string | null>>();
 
 async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
   const key = l.token.toLowerCase();
   if (imageCache.has(key)) return imageCache.get(key) ?? null;
+  const nullAt = imageNullAt.get(key);
+  if (nullAt !== undefined && Date.now() - nullAt < 300_000) return null;
   const pending = imageInFlight.get(key);
   if (pending) return pending;
   const task = (async (): Promise<string | null> => {
@@ -193,12 +197,16 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
         // timeout dan batas ukuran — jangan fetch URL sembarang
         // tanpa batas (bug hunt 2026-12-02).
         let meta: { image?: unknown } | null = null;
-        if (uri.startsWith("data:application/json;base64,")) {
+        if (uri.startsWith("data:")) {
           try {
-            const b64 = uri.slice("data:application/json;base64,".length);
-            if (b64.length <= 512 * 1024) {
-              const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-              meta = JSON.parse(new TextDecoder().decode(bytes)) as { image?: unknown };
+            const comma = uri.indexOf(",");
+            const header = uri.slice(0, comma);
+            const payload = uri.slice(comma + 1);
+            if (payload.length <= 512 * 1024) {
+              const text = header.includes(";base64")
+                ? new TextDecoder().decode(Uint8Array.from(atob(payload), (c) => c.charCodeAt(0)))
+                : decodeURIComponent(payload);
+              meta = JSON.parse(text) as { image?: unknown };
             }
           } catch { /* metadata rusak — monogram fallback */ }
         } else {
@@ -227,7 +235,12 @@ async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
         }
       }
     } catch { /* no image — monogram fallback */ }
-    imageCache.set(key, url);
+    // Kegagalan transien (offline/timeout/gateway down) tidak
+    // boleh jadi monogram permanen: hasil null hanya di-cache
+    // 5 menit, gambar yang ketemu di-cache seumur sesi
+    // (bug hunt 2026-12-02).
+    if (url !== null) imageCache.set(key, url);
+    else imageNullAt.set(key, Date.now());
     return url;
   })();
   imageInFlight.set(key, task);
@@ -369,23 +382,36 @@ function loadLaunchCache(): { launches: Launch[]; scannedTo: bigint } {
     const raw = localStorage.getItem(LAUNCH_CACHE_KEY);
     if (!raw) return { launches: [], scannedTo: DEPLOYMENT_START_BLOCK };
     const parsed = JSON.parse(raw) as { launches: Launch[]; scannedTo: string };
-    return {
-      launches: parsed.launches.map((l) => ({ ...l, configId: BigInt(l.configId), blockNumber: BigInt(l.blockNumber) })),
-      scannedTo: BigInt(parsed.scannedTo),
-    };
+    // Per-entri: satu entri rusak tidak boleh membuang seluruh
+    // cache + memundurkan scannedTo (bug hunt 2026-12-02).
+    const launches: Launch[] = [];
+    if (Array.isArray(parsed.launches)) {
+      for (const l of parsed.launches) {
+        try {
+          launches.push({ ...l, configId: BigInt(l.configId), blockNumber: BigInt(l.blockNumber) });
+        } catch { /* skip entri rusak */ }
+      }
+    }
+    let scannedTo = DEPLOYMENT_START_BLOCK;
+    try { scannedTo = BigInt(parsed.scannedTo); } catch { /* pakai default */ }
+    return { launches, scannedTo };
   } catch {
     return { launches: [], scannedTo: DEPLOYMENT_START_BLOCK };
   }
 }
 
 function saveLaunchCache(launches: Launch[], scannedTo: bigint): void {
+  // Cap 300 entri terbaru: metadataURI penuh per launch bikin
+  // quota localStorage cepat habis dan cache berhenti persist
+  // diam-diam (bug hunt 2026-12-02).
+  const capped = launches.slice(0, 300);
   try {
     // Hanya field Launch murni yang disimpan: meta/curveData
     // hasil enrich mengandung BigInt dan membuat JSON.stringify
     // melempar diam-diam — cache tidak pernah ter-persist
     // sesudah enrich pertama (bug hunt 2026-12-02).
     localStorage.setItem(LAUNCH_CACHE_KEY, JSON.stringify({
-      launches: launches.map((l) => ({
+      launches: capped.map((l) => ({
         token: l.token,
         curve: l.curve,
         creator: l.creator,
@@ -415,7 +441,16 @@ async function loadSeededLaunchCache(): Promise<{ launches: Launch[]; scannedTo:
   const cache = loadLaunchCache();
   if (seedLoadAttempted) return cache;
   try {
-    const res = await fetch("seed.json");
+    // Timeout 10s: fetch yang menggantung tidak boleh memblokir
+    // boot selamanya (bug hunt 2026-12-02).
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    let res: Response;
+    try {
+      res = await fetch("seed.json", { signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) return cache;
     // Flag dipasang sesudah fetch berhasil: kegagalan transien
     // di boot tidak boleh mematikan seed seumur sesi
@@ -461,7 +496,11 @@ async function connectWallet(): Promise<void> {
     state.account = accounts[0];
     state.holdings.clear();
     state.holdingsFor = null;
-    await refreshBalances();
+    setupWalletListeners();
+    // Connect sudah sukses di titik ini: kegagalan refresh
+    // saldo tidak boleh tampil sebagai error connect
+    // (bug hunt 2026-12-02).
+    try { await refreshBalances(); } catch { /* saldo menyusul */ }
     renderWallet();
     swapFormHandle?.refreshExecState();
     renderDiscover();
@@ -532,13 +571,17 @@ function openMobileNav(): void {
   nav.querySelector<HTMLElement>(".wallet-menu-item")?.focus();
 }
 
+let walletRenderedFor: string | null = null;
+
 function renderWallet(): void {
   const box = $("#wallet-status");
   // Jangan hancurkan menu wallet yang sedang terbuka hanya
   // karena event latar (chainChanged/poll) — focus user hilang
-  // (bug hunt 2026-12-02).
+  // (bug hunt 2026-12-02). Tapi kalau akunnya ganti, tombol
+  // tidak boleh tetap menampilkan alamat lama.
   const openMenu = box.querySelector(".wallet-menu:not(.hidden)");
-  if (openMenu && state.account) return;
+  if (openMenu && state.account && walletRenderedFor === state.account.toLowerCase()) return;
+  walletRenderedFor = state.account?.toLowerCase() ?? null;
   box.innerHTML = "";
   if (!state.account) {
     // Short "Connect" label on mobile (the full label does not fit the
@@ -615,7 +658,15 @@ async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }): Promise<
 }
 
 async function waitReceipt(hash: Hash) {
-  const receipt = await getPublicClient().waitForTransactionReceipt({ hash });
+  const receipt = await getPublicClient().waitForTransactionReceipt({
+    hash,
+    timeout: 600_000,
+    onReplaced: (replacement) => {
+      if (replacement.reason === "cancelled") {
+        throw new Error("Transaction was cancelled in the wallet.");
+      }
+    },
+  });
   // viem resolve juga untuk tx yang revert — tanpa cek status,
   // pool buy/sell/wrap yang revert dilaporkan "confirmed"
   // (bug hunt 2026-12-02).
@@ -632,6 +683,9 @@ async function waitReceipt(hash: Hash) {
 /** Market cap in WETH: current price × CIRCULATING supply. Null until price/supply are known. */
 function launchMcap(l: EnrichedLaunch): number | null {
   if (!l.meta || !l.price) return null;
+  // totalSupply 0n = gagal dibaca (bukan supply nyata):
+  // mcap tidak diketahui, jangan tampilkan 0 (bug hunt 2026-12-02).
+  if (l.meta.totalSupply === 0n) return null;
   const price = Number.parseFloat(l.price);
   if (!Number.isFinite(price) || price <= 0) return null;
   // Circulating supply = totalSupply minus what the curve still holds.
@@ -1259,18 +1313,24 @@ async function loadDayStats(): Promise<void> {
     if (run !== dayStatsRun) return;
     state.dayStats = summarizeDayStats(trades);
     state.dayTrades = trades;
+    const head = await client.getBlock({ blockNumber: latest });
+    state.chainHead = { block: latest, timeMs: Number(head.timestamp) * 1000 };
+    // TTL hanya sesudah semua langkah sukses: kegagalan getBlock
+    // tidak boleh menahan retry selama TTL (bug hunt 2026-12-02).
     state.dayStatsAt = Date.now();
     dayStatsCoveredCurves = enriched.length;
     dayStatsScannedEnriched = enriched.length;
-    const head = await client.getBlock({ blockNumber: latest });
-    state.chainHead = { block: latest, timeMs: Number(head.timestamp) * 1000 };
     renderDiscover();
     // Enrichment may still be adding tokens — scan again once more land,
     // so the table fills up instead of freezing at the first partial scan.
     if (state.launches.filter((l) => l.meta).length > dayStatsScannedEnriched) {
       setTimeout(() => void loadDayStats(), 2000);
     }
-  } catch { /* stats are best-effort; the table shows "—" until they load */ }
+  } catch {
+    // Jangan diam: statistik macet di "…" tanpa indikasi saat
+    // RPC down membingungkan (bug hunt 2026-12-02).
+    if (state.dayStatsAt === 0) state.scanStatus = "stats unavailable (RPC error) — retrying";
+  }
   finally { dayStatsRunning = false; }
 }
 
@@ -1332,7 +1392,15 @@ function renderDiscoverDebounced(): void {
     // (bug hunt 2026-12-02).
     if (state.view !== "discover") return;
     const grid = $("#token-grid");
-    if (grid && document.activeElement && grid.contains(document.activeElement)) return;
+    if (grid && document.activeElement && grid.contains(document.activeElement)) {
+      // Jangan starve: coba lagi sampai focus keluar grid
+      // (bug hunt 2026-12-02).
+      discoverRenderTimer = setTimeout(() => {
+        discoverRenderTimer = null;
+        renderDiscoverDebounced();
+      }, 1000);
+      return;
+    }
     renderDiscover();
   }, 300);
 }
@@ -1344,6 +1412,12 @@ async function enrichLaunches(): Promise<void> {
     await enrichLaunchesInner();
   } finally {
     enrichRunning = false;
+    // Token yang gagal karena RPC transien (429 sesaat) dicoba
+    // lagi terjadwal, bukan menunggu pemicu berikutnya
+    // (bug hunt 2026-12-02).
+    if (state.launches.some((l) => l.loadError)) {
+      setTimeout(() => void enrichLaunches(), 30_000);
+    }
   }
 }
 
@@ -1421,13 +1495,24 @@ function insertOptimisticLaunch(l: {
   renderDiscover();
 }
 
-let refreshLaunchesRunning = false;
+let refreshLaunchesRunning: Promise<void> | null = null;
 
 async function refreshLaunches(): Promise<void> {
   // Guard in-flight (bug hunt 2026-12-02): dua scan bulk
   // bersamaan menggandakan kerja dan bisa memundurkan marker.
-  if (refreshLaunchesRunning) return;
-  refreshLaunchesRunning = true;
+  // Pemanggil kedua MENUNGGU scan yang jalan (bukan return
+  // seketika) — deep link tidak boleh false-negative
+  // "Launch not found" selama scan boot berjalan.
+  if (refreshLaunchesRunning) return refreshLaunchesRunning;
+  refreshLaunchesRunning = refreshLaunchesInner();
+  try {
+    await refreshLaunchesRunning;
+  } finally {
+    refreshLaunchesRunning = null;
+  }
+}
+
+async function refreshLaunchesInner(): Promise<void> {
   try {
     state.scanStatus = "scanning…";
     renderDiscover();
@@ -1458,11 +1543,10 @@ async function refreshLaunches(): Promise<void> {
     refreshSwapLive();
     void enrichLaunches();
   } catch (err) {
-    state.scanStatus = "scan failed";
+    // Pesan kegagalan masuk scanStatus supaya tidak tertimpa
+    // renderDiscover berikutnya (bug hunt 2026-12-02).
+    state.scanStatus = `scan failed (${friendlyErrorMessage(err)}) — will retry`;
     renderDiscover();
-    showError($("#launch-count"), err);
-  } finally {
-    refreshLaunchesRunning = false;
   }
 }
 
@@ -1479,7 +1563,10 @@ function myLaunches(): EnrichedLaunch[] {
 }
 
 /** Read balanceOf for every known launch token (small batches); keep non-zero. */
+let holdingsFailed = false;
+
 async function loadHoldings(account: Address): Promise<void> {
+  holdingsFailed = false;
   const tokens = state.launches.map((l) => l.token);
   const fresh = new Map<string, { balance: bigint; decimals: number; symbol: string }>();
   const BATCH = 5;
@@ -1493,6 +1580,7 @@ async function loadHoldings(account: Address): Promise<void> {
       }
     }));
     for (const { token, bal } of results) {
+      if (bal === null) holdingsFailed = true;
       if (bal !== null && bal > 0n) {
         fresh.set(token.toLowerCase(), { balance: bal, decimals: 18, symbol: shortAddr(token) });
       }
@@ -1642,6 +1730,11 @@ async function renderProfile(): Promise<void> {
     await loadHoldings(account);
     if (!stillHere()) return;
     holdBox.innerHTML = "";
+    // Sebagian saldo gagal dibaca: jangan diam-diam tidak
+    // lengkap (bug hunt 2026-12-02).
+    if (holdingsFailed) {
+      holdBox.appendChild(el("div", "warn", "Some token balances could not be loaded — this list may be incomplete."));
+    }
     if (state.holdings.size === 0) {
       holdBox.textContent = "You don't hold any tokens from launches known to ConkFun yet.";
     } else {
@@ -1686,6 +1779,15 @@ type ChartValue = "price" | "mcap";
 let chartValue: ChartValue = "price";
 const chartCache = new Map<string, { at: number; data: ChartData }>();
 const chartInflight = new Map<string, Promise<ChartData>>();
+// Generasi cache: scan yang mulai sebelum invalidasi (trade)
+// tidak boleh menulis data pra-trade sesudah invalidasi
+// (bug hunt 2026-12-02).
+let tradeCacheGen = 0;
+function invalidateTradeCaches(l: EnrichedLaunch): void {
+  tradeCacheGen++;
+  chartCache.delete(l.curve.toLowerCase());
+  holdersCache.delete(l.token.toLowerCase());
+}
 
 type HoldersData = { count: number; top: Array<{ address: string; balance: bigint }>; truncated: boolean; scannedTo: bigint };
 const holdersCache = new Map<string, { at: number; data: HoldersData }>();
@@ -1700,10 +1802,11 @@ function getHolders(l: EnrichedLaunch): Promise<HoldersData> {
   if (cached && Date.now() - cached.at < CHART_CACHE_TTL_MS) return Promise.resolve(cached.data);
   const running = holdersInflight.get(key);
   if (running) return running;
+  const gen = tradeCacheGen;
   const p = scanTokenTransfers(l.token, l.blockNumber)
     .then((res) => {
       const data: HoldersData = { ...computeHolders(res.transfers, l.curve), truncated: res.truncated, scannedTo: res.scannedTo };
-      holdersCache.set(key, { at: Date.now(), data });
+      if (gen === tradeCacheGen) holdersCache.set(key, { at: Date.now(), data });
       holdersInflight.delete(key);
       return data;
     })
@@ -1722,9 +1825,10 @@ async function getDetailChartData(l: EnrichedLaunch): Promise<ChartData> {
   if (cached && Date.now() - cached.at < CHART_CACHE_TTL_MS) return cached.data;
   const running = chartInflight.get(key);
   if (running) return running;
+  const gen = tradeCacheGen;
   const p = scanCurveChart(l.curve, l.blockNumber, l.meta!.decimals, l.price ?? "0")
     .then((data) => {
-      chartCache.set(key, { at: Date.now(), data });
+      if (gen === tradeCacheGen) chartCache.set(key, { at: Date.now(), data });
       // Batasi cache: riwayat trade penuh per token tidak boleh
       // menumpuk seumur sesi (bug hunt 2026-12-02).
       while (chartCache.size > 20) {
@@ -1798,13 +1902,18 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
     }
     return { group, buttons };
   };
+  // Nilai lokal per panel: token tanpa supply tidak boleh
+  // me-reset preferensi mcap global untuk token berikutnya
+  // (bug hunt 2026-12-02).
+  let localValue: ChartValue = chartValue;
   const valueSeg = segGroup<ChartValue>(
     [
       { value: "price", label: "price" },
       { value: "mcap", label: "mcap" },
     ],
-    chartValue,
+    localValue,
     (v) => {
+      localValue = v;
       chartValue = v;
       void loadChart();
     },
@@ -1865,12 +1974,12 @@ function chartPanel(l: EnrichedLaunch): HTMLElement {
         mcapBtn.disabled = supply === null;
         // Tombol mcap yang ter-disable tidak boleh tetap terlihat
         // aktif sementara chart menggambar price (bug hunt 2026-12-02).
-        if (supply === null && chartValue === "mcap") {
-          chartValue = "price";
+        if (supply === null && localValue === "mcap") {
+          localValue = "price";
           for (const [v, bb] of valueSeg.buttons) bb.classList.toggle("active", v === "price");
         }
       }
-      const useMcap = chartValue === "mcap" && supply !== null;
+      const useMcap = localValue === "mcap" && supply !== null;
       const scale = useMcap ? supply : 1;
       const unit = useMcap ? "ETH" : "WETH";
       const valueWord = useMcap ? "mcap" : "price";
@@ -2231,19 +2340,20 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
 
   async function refreshBalRow(): Promise<void> {
     const dir = direction;
+    const acct = state.account;
     try {
       if (dir === "buy") {
         balVal.textContent = `${fmtAmount(state.wethBalance, 18)} WETH`;
       } else {
-        if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
+        if (!acct) { balVal.textContent = "Connect a wallet to see your balance."; return; }
         // Selalu baca segar: cache selamanya menampilkan saldo
         // sebelum trade sesudah sell berhasil (bug hunt 2026-12-02).
-        tokenBalance = await getTokenBalance(l.token, state.account);
-        // Arah bisa sudah flip selama await (bug hunt 2026-12-02).
-        if (direction !== dir) return;
+        tokenBalance = await getTokenBalance(l.token, acct);
+        // Arah/akun bisa sudah berubah selama await (bug hunt 2026-12-02).
+        if (direction !== dir || state.account !== acct) return;
         balVal.textContent = `${fmtAmount(tokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
-    } catch { if (direction === dir) balVal.textContent = "Could not load balance."; }
+    } catch { if (direction === dir && state.account === acct) balVal.textContent = "Could not load balance."; }
   }
 
   function setDirection(dir: "buy" | "sell"): void {
@@ -2291,14 +2401,18 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
       refreshExecState();
       return;
     }
-    if (!Number.isFinite(Number(raw))) {
-      quoteBox.textContent = "Invalid amount — use digits and a dot, e.g. 0.01";
-      refreshExecState();
-      return;
-    }
     try {
       const decimals = direction === "buy" ? 18 : l.meta!.decimals;
-      const amountIn = parseUnits(raw, decimals);
+      // parseUnits throw untuk desimal berlebih: tampilkan
+      // "Invalid amount", bukan pesan viem mentah (bug hunt 2026-12-02).
+      let amountIn: bigint;
+      try {
+        amountIn = parseUnits(raw, decimals);
+      } catch {
+        quoteBox.textContent = `Invalid amount — max ${decimals} decimal places for this token.`;
+        refreshExecState();
+        return;
+      }
       lastAmountIn = amountIn;
       const q = await quoteCurve(l.curve!, amountIn, direction === "sell");
       if (seq !== quoteSeq) return;
@@ -2414,12 +2528,22 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
         m.body.appendChild(reviewRow("Approvals needed", plan.approvals.map((a) => `${shortAddr(a.token)} → ${shortAddr(a.spender)} (${fmtAmount(a.amount, inDec)})`).join(", ")));
       }
       resetExec();
+      // Snapshot plan + akun + amount + arah SAAT modal dibuka:
+      // verifikasi receipt tidak boleh memakai state form live
+      // (user bisa edit amount/flip/ganti akun selama plan
+      // dibangun atau tx confirming) — itu bikin swap sukses
+      // dilaporkan gagal lalu re-sign = swap dobel
+      // (bug hunt 2026-12-02).
+      const planSnap = plan;
+      const accountSnap = state.account!;
+      const amountSnap = needed;
+      const isSellSnap = !isBuy;
       m.signBtn.onclick = async () => {
         try {
           reviewBeginSign();
-          const p = lastPlan!;
+          const p = planSnap;
           for (const ap of p.approvals) {
-            const allowance = await getAllowance(ap.token, state.account!, ap.spender);
+            const allowance = await getAllowance(ap.token, accountSnap, ap.spender);
             if (allowance < ap.amount) {
               m.statusBox.appendChild(el("div", "muted", `Approving ${shortAddr(ap.token)} for ${shortAddr(ap.spender)}…`));
               const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount));
@@ -2429,7 +2553,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
           m.statusBox.appendChild(el("div", "muted", "Sending swap — confirm in your wallet…"));
           const hash = await sendTx(p.transaction);
           m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting for confirmation…`));
-          const parsed = await waitForSwapReceipt(hash, l.curve!, state.account!, state.account!, direction === "sell", lastAmountIn, p.quote.minimumAmountOut);
+          const parsed = await waitForSwapReceipt(hash, l.curve!, accountSnap, accountSnap, isSellSnap, amountSnap, p.quote.minimumAmountOut);
           m.statusBox.appendChild(el("div", "ok", `Swap confirmed. Received ${fmtAmount(parsed.amountOut, outDec)} ${outSym}. Consumed ${fmtAmount(parsed.consumedAmountIn, inDec)}.`));
           lastPlan = null;
           reviewFinish();
@@ -2496,8 +2620,7 @@ function tradePanel(l: EnrichedLaunch): HTMLElement {
         // The trade moved the price: drop the cached chart and rebuild just
         // the chart panel, so it shows the new point — the "Swap confirmed"
         // message lives in the modal, not on the page.
-        chartCache.delete(l.curve.toLowerCase());
-        holdersCache.delete(l.token.toLowerCase());
+        invalidateTradeCaches(l);
         const oldChart = document.querySelector(".chart-panel");
         if (oldChart) oldChart.replaceWith(chartPanel(l));
       },
@@ -2666,16 +2789,17 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
 
   async function refreshPoolBalRow(): Promise<void> {
     const dir = direction;
+    const acct = state.account;
     try {
       if (dir === "buy") {
         balVal.textContent = `${fmtAmount(state.ethBalance, 18)} ETH`;
       } else {
-        if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
-        poolTokenBalance = await getTokenBalance(l.token, state.account);
-        if (direction !== dir) return;
+        if (!acct) { balVal.textContent = "Connect a wallet to see your balance."; return; }
+        poolTokenBalance = await getTokenBalance(l.token, acct);
+        if (direction !== dir || state.account !== acct) return;
         balVal.textContent = `${fmtAmount(poolTokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
-    } catch { if (direction === dir) balVal.textContent = "Could not load balance."; }
+    } catch { if (direction === dir && state.account === acct) balVal.textContent = "Could not load balance."; }
   }
 
   function setDirection(dir: "buy" | "sell"): void {
@@ -2726,9 +2850,21 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
       refreshExecState();
       return;
     }
+    if (!Number.isFinite(Number(raw))) {
+      quoteBox.textContent = "Invalid amount — use digits and a dot, e.g. 0.01";
+      refreshExecState();
+      return;
+    }
     try {
       if (direction === "buy") {
-        const amountIn = parseUnits(raw, 18);
+        let amountIn: bigint;
+        try {
+          amountIn = parseUnits(raw, 18);
+        } catch {
+          quoteBox.textContent = "Invalid amount — max 18 decimal places.";
+          refreshExecState();
+          return;
+        }
         lastAmountIn = amountIn;
         const st = await getPoolState(pool);
         if (seq !== quoteSeq) return;
@@ -2764,7 +2900,14 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         hasQuote = true;
         execBtn.textContent = "Preview & execute";
       } else {
-        const amountIn = parseUnits(raw, l.meta!.decimals);
+        let amountIn: bigint;
+        try {
+          amountIn = parseUnits(raw, l.meta!.decimals);
+        } catch {
+          quoteBox.textContent = `Invalid amount — max ${l.meta!.decimals} decimal places for this token.`;
+          refreshExecState();
+          return;
+        }
         lastAmountIn = amountIn;
         const q = await quotePoolOrPartial(l.token, amountIn);
         if (seq !== quoteSeq) return;
@@ -2831,22 +2974,26 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
           return;
         }
         const outMeta = lastOutMeta ?? { symbol: baseSymbol, decimals: l.meta!.decimals };
-        const tx = lastPartial
-          ? buildNativePoolBuyPartial(pool, lastAmountIn, lastMinOut, state.account)
-          : buildNativePoolBuy(pool, lastAmountIn, lastMinOut, state.account);
+        // Snapshot saat klik (bug hunt 2026-12-02).
+        const buyAmount = lastAmountIn;
+        const buyMinOut = lastMinOut;
+        const buyPartial = lastPartial;
+        const tx = buyPartial
+          ? buildNativePoolBuyPartial(pool, buyAmount, buyMinOut, state.account)
+          : buildNativePoolBuy(pool, buyAmount, buyMinOut, state.account);
         const m = openReviewModal({
           signLabel: "Sign & execute in wallet",
           onClose: () => resetExec(),
         });
-        m.body.appendChild(reviewRow(lastPartial ? "You pay (max)" : "You pay", `${fmtAmount(lastAmountIn, 18)} ETH`));
-        m.body.appendChild(reviewRow("You receive (min)", `${fmtAmount(lastMinOut, outMeta.decimals)} ${outMeta.symbol}`));
-        if (lastPartial) m.body.appendChild(reviewRow("Unspent (refunded)", `${fmtAmount(lastPartial.left, 18)} ETH`));
+        m.body.appendChild(reviewRow(buyPartial ? "You pay (max)" : "You pay", `${fmtAmount(buyAmount, 18)} ETH`));
+        m.body.appendChild(reviewRow("You receive (min)", `${fmtAmount(buyMinOut, outMeta.decimals)} ${outMeta.symbol}`));
+        if (buyPartial) m.body.appendChild(reviewRow("Unspent (refunded)", `${fmtAmount(buyPartial.left, 18)} ETH`));
         m.body.appendChild(reviewRow("To (pool)", reviewAddrValue(pool)));
         resetExec();
         m.signBtn.onclick = async () => {
           try {
             reviewBeginSign();
-            m.statusBox.appendChild(el("div", "muted", `Buying with ${fmtAmount(lastAmountIn, 18)} ETH via the native router — confirm in your wallet…`));
+            m.statusBox.appendChild(el("div", "muted", `Buying with ${fmtAmount(buyAmount, 18)} ETH via the native router — confirm in your wallet…`));
             const hash = await sendTx(tx);
             m.statusBox.appendChild(el("div", "muted", `Tx sent: ${shortAddr(hash)} — waiting…`));
             await waitReceipt(hash);
@@ -2888,12 +3035,14 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         m.body.appendChild(reviewRow("Approvals needed", plan.approvals.map((a) => `${shortAddr(a.token)} → ${shortAddr(a.spender)}`).join(", ")));
       }
       resetExec();
+      const planSnap = plan;
+      const accountSnap = state.account!;
       m.signBtn.onclick = async () => {
         try {
           reviewBeginSign();
-          const p = lastPlan!;
+          const p = planSnap;
           for (const ap of p.approvals) {
-            const allowance = await getAllowance(ap.token, state.account!, ap.spender);
+            const allowance = await getAllowance(ap.token, accountSnap, ap.spender);
             if (allowance < ap.amount) {
               m.statusBox.appendChild(el("div", "muted", `Approving ${shortAddr(ap.token)} for ${shortAddr(ap.spender)}…`));
               const ah = await sendTx(buildApproveTx(ap.token, ap.spender, ap.amount));
@@ -2956,8 +3105,11 @@ function poolTradePanel(l: EnrichedLaunch, pool: Address): HTMLElement {
     onExecuted: async () => {
       await refreshBalances();
       renderWallet();
-      chartCache.delete(l.curve.toLowerCase());
-      holdersCache.delete(l.token.toLowerCase());
+      invalidateTradeCaches(l);
+      // Sama seperti panel curve: chart yang terlihat harus
+      // dibangun ulang, bukan cuma cache dibuang (bug hunt 2026-12-02).
+      const oldChart = document.querySelector(".chart-panel");
+      if (oldChart) oldChart.replaceWith(chartPanel(l));
     },
   }).element);
   return wrap;
@@ -3334,8 +3486,7 @@ function renderSwapForm(): void {
       l.price = priceFromSqrtPrice(fresh.state.sqrtPrice, l.meta!.decimals, 18);
       renderDiscover();
       refreshSwapSelector();
-      chartCache.delete(l.curve.toLowerCase());
-      holdersCache.delete(l.token.toLowerCase());
+      invalidateTradeCaches(l);
     },
   };
   if (status === 1) {
@@ -3677,8 +3828,19 @@ function detailTabs(
     if (active === "holders") {
       body.innerHTML = "";
       body.appendChild(el("div", "muted", "Loading holders…"));
-      const res = await holdersLoad;
+      let res = await holdersLoad;
       if (active !== "holders" || run !== tabRun) return;
+      // Promise holdersLoad yang settled dengan error tidak boleh
+      // dipakai ulang selamanya: klik tab lagi = coba segar
+      // (bug hunt 2026-12-02).
+      if ("error" in res) {
+        try {
+          res = await getHolders(l);
+        } catch (err) {
+          res = { error: friendlyErrorMessage(err) };
+        }
+        if (active !== "holders" || run !== tabRun) return;
+      }
       body.innerHTML = "";
       if ("error" in res) {
         showError(body, new Error(res.error));
@@ -3800,9 +3962,14 @@ async function loadConfigsForForm(): Promise<void> {
   configsLoading = true;
   sel.innerHTML = "";
   info.textContent = "Loading configs from chain…";
+  // Timeout race tidak membatalkan request aslinya: configsLoading
+  // hanya dilepas saat listConfigs benar-benar settle, supaya
+  // Retry tidak menjalankan scan kedua bersamaan (bug hunt 2026-12-02).
+  const load = listConfigs(100);
+  void load.catch(() => { /* ditangani di bawah */ }).finally(() => { configsLoading = false; });
   try {
     const res = await Promise.race([
-      listConfigs(10),
+      load,
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("Timed out after 60s — the RPC is slow or unreachable.")), 60_000)),
     ]);
@@ -3815,8 +3982,6 @@ async function loadConfigsForForm(): Promise<void> {
     const retry = el("button", "btn", "↻ Retry") as HTMLButtonElement;
     retry.onclick = () => void loadConfigsForForm();
     info.appendChild(retry);
-  } finally {
-    configsLoading = false;
   }
 }
 
@@ -4595,7 +4760,14 @@ async function handleCreate(): Promise<void> {
     }
     c = fresh;
   } catch { /* RPC gagal: lanjut dengan snapshot yang ada */ }
-  await refreshBalances();
+  // refreshBalances di luar try = klik Launch saat RPC down
+  // tidak terjadi apa-apa tanpa pesan (bug hunt 2026-12-02).
+  try {
+    await refreshBalances();
+  } catch (err) {
+    resultBox.appendChild(el("div", "error", `Couldn't refresh balances: ${friendlyErrorMessage(err)}`));
+    return;
+  }
   const name = ($("#create-name") as HTMLInputElement).value.trim();
   const symbol = ($("#create-symbol") as HTMLInputElement).value.trim().toUpperCase();
   // Mode auto: compose ulang dari form saat launch. Field bisa
@@ -4811,11 +4983,18 @@ function ensureBackgroundStarted(): void {
 /** Ikuti pergantian akun/chain di wallet: tanpa listener ini
  * aplikasi terus bertransaksi sebagai akun lama sesudah user
  * ganti akun di wallet (bug hunt 2026-12-02). */
+let walletListenersInstalled = false;
+
 function setupWalletListeners(): void {
+  // Dipanggil di boot DAN sesudah connect sukses (wallet yang
+  // ter-inject terlambat tetap dapat listener), tapi hanya
+  // sekali (bug hunt 2026-12-02).
+  if (walletListenersInstalled) return;
   const eth = (window as unknown as {
     ethereum?: { on?: (ev: string, fn: (arg: unknown) => void) => void };
   }).ethereum;
   if (!eth?.on) return;
+  walletListenersInstalled = true;
   eth.on("accountsChanged", (arg) => {
     const accounts = Array.isArray(arg) ? (arg as string[]) : [];
     const next = accounts[0] as Address | undefined;
@@ -4845,19 +5024,22 @@ function setupWalletListeners(): void {
     // diam-diam berubah (bug hunt 2026-12-02). Kalau sign
     // sedang in-flight, modal dibiarkan (hasilnya di sana).
     if (!reviewBusy) closeReviewModal();
-    void refreshBalances().then(() => {
+    // finally: header tidak boleh tetap menampilkan akun lama
+    // kalau refresh saldo gagal (bug hunt 2026-12-02).
+    void refreshBalances().catch(() => { /* saldo lama tetap tampil */ }).finally(() => {
       renderWallet();
       swapFormHandle?.refreshExecState();
       renderDiscover();
       if (state.view === "profile") void renderProfile();
       if (state.view === "detail" && state.detailCurve) renderDetail(state.detailCurve);
+      if (state.view === "swap") renderSwapForm();
     });
   });
   eth.on("chainChanged", () => {
     // sendTx sudah mengecek ulang chain saat kirim; di sini cukup
     // segarkan saldo/tampilan.
     if (state.account) {
-      void refreshBalances().then(() => renderWallet());
+      void refreshBalances().catch(() => { /* abaikan */ }).finally(() => renderWallet());
     }
   });
 }
@@ -5105,6 +5287,12 @@ async function boot(): Promise<void> {
     if (launch) state.swapWrap = null;
     showView("swap");
     renderSwap();
+    // Deep link bertarget yang tidak ketemu tidak boleh diam
+    // saja seolah token tampil itu targetnya (bug hunt 2026-12-02).
+    if (target && !launch && swapSlotEl) {
+      const note = el("div", "warn", `Launch ${shortAddr(target)} not found — showing the current selection instead.`);
+      swapSlotEl.prepend(note);
+    }
   };
   window.addEventListener("hashchange", () => {
     const h = location.hash.replace(/^#\/?/, "");
@@ -5142,4 +5330,12 @@ async function boot(): Promise<void> {
   }
 }
 
-document.addEventListener("DOMContentLoaded", () => void boot());
+document.addEventListener("DOMContentLoaded", () => {
+  void boot().catch((err: unknown) => {
+    // boot() yang throw tidak boleh jadi halaman mati diam-diam
+    // (bug hunt 2026-12-02).
+    const main = document.querySelector("main") ?? document.body;
+    const box = el("div", "error", `ConkFun failed to start: ${friendlyErrorMessage(err)} — reload the page to retry.`);
+    main.prepend(box);
+  });
+});

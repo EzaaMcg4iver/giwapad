@@ -288,7 +288,9 @@ export function buildCandleSvg(
   }
   const log = opts.log === true && logFloor > 0;
   if (log) yMin = logFloor;
-  const toY = (v: number): number => (log ? Math.log10(v) : v);
+  // Clamp ke lantai log: candle berharga 0 tidak boleh jadi
+  // koordinat Infinity dan hilang dari chart (bug hunt 2026-12-02).
+  const toY = (v: number): number => (log ? Math.log10(Math.max(v, logFloor)) : v);
   let ly0 = toY(yMin);
   let ly1 = toY(yMax);
   const yPad = (ly1 - ly0) * 0.08;

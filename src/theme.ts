@@ -53,7 +53,13 @@ export function initTheme(): void {
     applyTheme(saved);
     return;
   }
-  applyTheme(window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark", false);
+  const mq = window.matchMedia("(prefers-color-scheme: light)");
+  applyTheme(mq.matches ? "light" : "dark", false);
+  // Ikuti perubahan tema OS di tengah sesi selama user belum
+  // memilih tema sendiri (bug hunt 2026-12-02).
+  mq.addEventListener("change", (e) => {
+    if (!readSavedTheme()) applyTheme(e.matches ? "light" : "dark", false);
+  });
 }
 
 export function toggleTheme(): void {

@@ -240,6 +240,9 @@ export async function requestAccounts(): Promise<Address[]> {
   const eth = (window as unknown as { ethereum?: { request: (a: { method: string; params?: unknown[] }) => Promise<unknown> } }).ethereum;
   if (!eth) throw new Error("No injected wallet found (window.ethereum is missing).");
   const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
+  // Wallet nakal bisa mengembalikan non-array: jangan bocorkan
+  // TypeError mentah ke user (bug hunt 2026-12-02).
+  if (!Array.isArray(accounts)) throw new Error("Wallet returned no accounts — try again.");
   return accounts as Address[];
 }
 
@@ -279,7 +282,12 @@ export async function ensureGiwaChain(): Promise<void> {
       method: "wallet_switchEthereumChain",
       params: [{ chainId: chainIdHex }],
     });
-    return;
+    // Verifikasi ulang: wallet bisa resolve switch tanpa benar-
+    // benar berpindah — tx tidak boleh terkirim di chain salah
+    // (bug hunt 2026-12-02).
+    const after = (await eth.request({ method: "eth_chainId" })) as string;
+    if (typeof after === "string" && Number.parseInt(after, 16) === CHAIN_ID) return;
+    throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
   } catch (err) {
     if (providerErrorCode(err) === 4001) throw new Error("Chain switch rejected in wallet, try again.");
     if (!isUnknownChainError(err)) throw err;
@@ -298,6 +306,10 @@ export async function ensureGiwaChain(): Promise<void> {
         method: "wallet_switchEthereumChain",
         params: [{ chainId: chainIdHex }],
       });
+      const after = (await eth.request({ method: "eth_chainId" })) as string;
+      if (!(typeof after === "string" && Number.parseInt(after, 16) === CHAIN_ID)) {
+        throw new Error("Wallet did not switch to GIWA Sepolia — switch manually and try again.");
+      }
     } catch (switchErr) {
       if (providerErrorCode(switchErr) === 4001) throw new Error("Chain switch rejected in wallet, try again.");
       throw switchErr;
@@ -364,15 +376,16 @@ export async function verifyCore(): Promise<{ blockNumber: bigint; factory: Addr
   return { blockNumber, factory: FACTORY, registry: REGISTRY };
 }
 
-export async function listConfigs(limit = 10): Promise<{ nextConfigId: bigint; configs: LaunchConfig[]; blockNumber: bigint }> {
+export async function listConfigs(limit = 100): Promise<{ nextConfigId: bigint; configs: LaunchConfig[]; blockNumber: bigint }> {
   const client = getPublicClient();
   const blockNumber = await resolveAmmoraFinalizedHead([client], giwaSepoliaAutoRoute.finality);
   const nextConfigId = await getAmmoraV4NextConfigId(client, REGISTRY, blockNumber);
   const total = nextConfigId > 1n ? nextConfigId - 1n : 0n;
   const count = Math.min(limit, Number(total));
   const configs: LaunchConfig[] = [];
-  // Muat config TERBARU, bukan 10 tertua: id di atas limit
-  // tidak boleh hilang dari dropdown (bug hunt 2026-12-02).
+  // Muat SEMUA config (cap 100): jendela "10 terbaru" maupun
+  // "10 tertua" sama-sama menyembunyikan config enabled di
+  // luar jendela (bug hunt 2026-12-02).
   const firstId = total - BigInt(count) + 1n;
   for (let i = 0; i < count; i++) {
     configs.push(await getAmmoraV4ConfigAtBlock(client, REGISTRY, firstId + BigInt(i), blockNumber));
@@ -417,7 +430,12 @@ export async function scanLaunches(
   for (const log of logs) {
     if (log.topics[0]?.toLowerCase() !== LAUNCH_CREATED_TOPIC.toLowerCase()) continue;
     if (log.blockNumber == null || log.transactionHash == null) continue;
-    const decoded = decodeEventLog({ abi: [LAUNCH_CREATED_EVENT], data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+    // Satu log rusak tidak boleh membunuh seluruh scan selamanya
+    // (bug hunt 2026-12-02).
+    let decoded;
+    try {
+      decoded = decodeEventLog({ abi: [LAUNCH_CREATED_EVENT], data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+    } catch { continue; }
     out.push({
       token: decoded.args.token,
       curve: decoded.args.curve,
@@ -760,7 +778,12 @@ export async function scanLaunchEvents(fromBlock: bigint, toBlock: bigint): Prom
   for (const log of logs) {
     if (log.topics[0]?.toLowerCase() !== LAUNCH_CREATED_TOPIC.toLowerCase()) continue;
     if (log.blockNumber == null || log.transactionHash == null) continue;
-    const decoded = decodeEventLog({ abi: [LAUNCH_CREATED_EVENT], data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+    // Satu log rusak tidak boleh membunuh seluruh scan selamanya
+    // (bug hunt 2026-12-02).
+    let decoded;
+    try {
+      decoded = decodeEventLog({ abi: [LAUNCH_CREATED_EVENT], data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+    } catch { continue; }
     out.push({
       token: decoded.args.token,
       curve: decoded.args.curve,
@@ -1019,7 +1042,10 @@ export async function planCurveSwap(
   const plan = await sdk.planSwapExactInput({
     includedAmountIn: amountIn,
     baseForQuote,
-    allowPartialFill: fill.kind === "graduation-boundary",
+    // Partial sells (posisi > reserve WETH curve) juga harus
+    // bisa dieksekusi — quote-nya tampil tapi exec selalu
+    // throw "requires partial fill" (bug hunt 2026-12-02).
+    allowPartialFill: fill.kind === "graduation-boundary" || fill.kind === "partial",
     slippageBps,
     recipient,
     deadline: BigInt(Math.floor(Date.now() / 1000) + 1200),
@@ -1070,8 +1096,18 @@ export async function waitForLaunchCreated(
   // waitForTransactionReceipt, bukan getTransactionReceipt sekali
   // tembak: tx yang belum ke-mine bikin error palsu sesudah
   // broadcast → user sign ulang → launch dobel + fee dobel
-  // (bug hunt 2026-12-02).
-  const full = await client.waitForTransactionReceipt({ hash });
+  // (bug hunt 2026-12-02). Timeout 10 menit (bukan default 180s)
+  // + onReplaced supaya cancel/speed-up di wallet tidak
+  // menggantung modal sampai timeout.
+  const full = await client.waitForTransactionReceipt({
+    hash,
+    timeout: 600_000,
+    onReplaced: (replacement) => {
+      if (replacement.reason === "cancelled") {
+        throw new Error("Transaction was cancelled in the wallet.");
+      }
+    },
+  });
   const created = parseAmmoraV4LaunchCreatedReceipt(full, FACTORY);
   if (created.configId !== expectedConfigId || created.configHash.toLowerCase() !== expectedConfigHash.toLowerCase()) {
     throw new Error("Launch receipt does not match the selected Config — do not trust this result.");
@@ -1100,7 +1136,15 @@ export async function waitForSwapReceipt(
   const client = getPublicClient();
   // Sama seperti waitForLaunchCreated: tunggu sampai ke-mine,
   // jangan error palsu yang memancing sign ulang (swap dobel).
-  const receipt = await client.waitForTransactionReceipt({ hash });
+  const receipt = await client.waitForTransactionReceipt({
+    hash,
+    timeout: 600_000,
+    onReplaced: (replacement) => {
+      if (replacement.reason === "cancelled") {
+        throw new Error("Transaction was cancelled in the wallet.");
+      }
+    },
+  });
   const parsed = parseAmmoraV4SwapReceipt(receipt, curve, {
     trader,
     recipient,
