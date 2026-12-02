@@ -504,7 +504,7 @@ export async function scanCurveChart(
     maximumWindow: 10000n,
     retriesPerClient: 2,
   });
-  const trades: Array<{ block: bigint; price: number }> = [];
+  const trades: Array<{ block: bigint; price: number; logIndex: number }> = [];
   const tradesList: TradeEvent[] = [];
   for (const log of logs) {
     if (log.topics[0]?.toLowerCase() !== CURVE_SWAP_TOPIC.toLowerCase()) continue;
@@ -512,7 +512,7 @@ export async function scanCurveChart(
     try {
       const decoded = decodeEventLog({ abi: [CURVE_SWAP_EVENT], data: log.data, topics: log.topics as [Hex, ...Hex[]] });
       const price = Number.parseFloat(priceFromSqrtPrice(decoded.args.nextSqrtPrice, baseDecimals, 18));
-      trades.push({ block: log.blockNumber, price });
+      trades.push({ block: log.blockNumber, price, logIndex: log.logIndex ?? 0 });
       tradesList.push({
         curve,
         trader: decoded.args.trader,
@@ -528,7 +528,7 @@ export async function scanCurveChart(
       });
     } catch { /* not a Swap-shaped log — ignore */ }
   }
-  trades.sort((a, b) => Number(a.block - b.block));
+  trades.sort((a, b) => Number(a.block - b.block) || a.logIndex - b.logIndex);
 
   // Two real block headers; everything between is linear interpolation.
   const [firstHeader, lastHeader] = await Promise.all([
@@ -577,13 +577,28 @@ export async function getTokenMeta(token: Address): Promise<TokenMeta> {
   const ok = (i: number): unknown => (legs[i]?.status === "success" ? legs[i]?.result : undefined);
   const name = ok(0);
   const symbol = ok(1);
-  const decimals = ok(2);
+  let decimals = ok(2);
   const totalSupply = ok(3);
+  if (typeof decimals !== "number") {
+    // Decimals TIDAK boleh ditebak 18: token 9-decimal (mis. CONK)
+    // jadi salah skala 10^9x di semua parse amount. Coba baca
+    // langsung sekali; kalau tetap gagal, lempar error supaya
+    // pemanggil menandai gagal muat, bukan menampilkan angka
+    // salah (bug hunt 2026-12-02).
+    decimals = await client.readContract({
+      address: token,
+      abi: ERC20_META_ABI,
+      functionName: "decimals",
+    });
+    if (typeof decimals !== "number") {
+      throw new Error("Could not read token decimals.");
+    }
+  }
   return {
     address: token,
     name: typeof name === "string" ? name : "Unknown",
     symbol: typeof symbol === "string" ? symbol : "???",
-    decimals: typeof decimals === "number" ? decimals : 18,
+    decimals,
     totalSupply: typeof totalSupply === "bigint" ? totalSupply : 0n,
   };
 }
@@ -808,7 +823,9 @@ export async function scanTokenTransfers(
     } catch { /* not a Transfer-shaped log — ignore */ }
   }
   transfers.sort((a, b) => Number(a.block - b.block));
-  return { transfers, truncated, scannedTo: latest };
+  // scannedTo = batas BAWAH scan (fromBlock), sesuai yang
+  // ditampilkan UI sebagai "scanned back to block X".
+  return { transfers, truncated, scannedTo: fromBlock };
 }
 
 export async function getTokenBalance(token: Address, owner: Address): Promise<bigint> {
@@ -1047,7 +1064,11 @@ export async function waitForLaunchCreated(
   expectedConfigHash: Hex,
 ): Promise<{ token: Address; curve: Address; creator: Address; configId: bigint; configHash: Hex; protocolVersion: number; metadataURI: string; blockNumber: bigint }> {
   const client = getPublicClient();
-  const full = await client.getTransactionReceipt({ hash });
+  // waitForTransactionReceipt, bukan getTransactionReceipt sekali
+  // tembak: tx yang belum ke-mine bikin error palsu sesudah
+  // broadcast → user sign ulang → launch dobel + fee dobel
+  // (bug hunt 2026-12-02).
+  const full = await client.waitForTransactionReceipt({ hash });
   const created = parseAmmoraV4LaunchCreatedReceipt(full, FACTORY);
   if (created.configId !== expectedConfigId || created.configHash.toLowerCase() !== expectedConfigHash.toLowerCase()) {
     throw new Error("Launch receipt does not match the selected Config — do not trust this result.");
@@ -1074,7 +1095,9 @@ export async function waitForSwapReceipt(
   minimumAmountOut: bigint,
 ): Promise<{ consumedAmountIn: bigint; amountLeft: bigint; amountOut: bigint }> {
   const client = getPublicClient();
-  const receipt = await client.getTransactionReceipt({ hash });
+  // Sama seperti waitForLaunchCreated: tunggu sampai ke-mine,
+  // jangan error palsu yang memancing sign ulang (swap dobel).
+  const receipt = await client.waitForTransactionReceipt({ hash });
   const parsed = parseAmmoraV4SwapReceipt(receipt, curve, {
     trader,
     recipient,
@@ -1268,7 +1291,7 @@ export function buildNativePoolBuy(
       ethAmountIn,
       minimumAmountOut,
       recipient,
-      BigInt(Math.floor(Date.now() / 1000) + 600),
+      BigInt(Math.floor(Date.now() / 1000) + 1200),
       zero,
     ),
   };
@@ -1293,7 +1316,7 @@ export function buildNativePoolBuyPartial(
       maximumEthIn,
       minimumAmountOut,
       recipient,
-      BigInt(Math.floor(Date.now() / 1000) + 600),
+      BigInt(Math.floor(Date.now() / 1000) + 1200),
       zero,
     ),
   };

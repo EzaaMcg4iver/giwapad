@@ -169,26 +169,55 @@ function tokenMonogram(l: EnrichedLaunch, size: "sm" | "lg" = "sm"): HTMLElement
 
 /** Resolve a launch's metadata image (if its metadataURI points at one); null otherwise. */
 const imageCache = new Map<string, string | null>();
+const imageInFlight = new Map<string, Promise<string | null>>();
 
 async function fetchTokenImage(l: EnrichedLaunch): Promise<string | null> {
   const key = l.token.toLowerCase();
   if (imageCache.has(key)) return imageCache.get(key) ?? null;
-  let url: string | null = null;
-  try {
-    const uri = (l.metadataURI || "").trim();
-    if (uri) {
-      const jsonUrl = uri.startsWith("ipfs://") ? `https://ipfs.io/ipfs/${uri.slice(7)}` : uri;
-      const res = await fetch(jsonUrl);
-      if (res.ok) {
-        const meta = (await res.json()) as { image?: unknown };
-        if (typeof meta.image === "string" && meta.image) {
-          url = meta.image.startsWith("ipfs://") ? `https://ipfs.io/ipfs/${meta.image.slice(7)}` : meta.image;
+  const pending = imageInFlight.get(key);
+  if (pending) return pending;
+  const task = (async (): Promise<string | null> => {
+    let url: string | null = null;
+    try {
+      const uri = (l.metadataURI || "").trim();
+      if (uri) {
+        // metadataURI ditulis bebas oleh creator token on-chain:
+        // hanya https (atau ipfs via gateway), dengan timeout dan
+        // batas ukuran — jangan fetch URL sembarang tanpa batas
+        // (bug hunt 2026-12-02).
+        const jsonUrl = uri.startsWith("ipfs://") ? `https://ipfs.io/ipfs/${uri.slice(7)}` : uri;
+        if (jsonUrl.startsWith("https://")) {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 8000);
+          try {
+            const res = await fetch(jsonUrl, { signal: ctrl.signal });
+            if (res.ok) {
+              const text = await res.text();
+              if (text.length <= 512 * 1024) {
+                const meta = JSON.parse(text) as { image?: unknown };
+                if (typeof meta.image === "string" && meta.image) {
+                  const img = meta.image.startsWith("ipfs://")
+                    ? `https://ipfs.io/ipfs/${meta.image.slice(7)}`
+                    : meta.image;
+                  if (img.startsWith("https://")) url = img;
+                }
+              }
+            }
+          } finally {
+            clearTimeout(timer);
+          }
         }
       }
-    }
-  } catch { /* no image — monogram fallback */ }
-  imageCache.set(key, url);
-  return url;
+    } catch { /* no image — monogram fallback */ }
+    imageCache.set(key, url);
+    return url;
+  })();
+  imageInFlight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    imageInFlight.delete(key);
+  }
 }
 
 /** Token tile: metadata image when one exists, monogram otherwise. */
@@ -348,10 +377,13 @@ let seedLoadAttempted = false;
 async function loadSeededLaunchCache(): Promise<{ launches: Launch[]; scannedTo: bigint }> {
   const cache = loadLaunchCache();
   if (seedLoadAttempted) return cache;
-  seedLoadAttempted = true;
   try {
     const res = await fetch("seed.json");
     if (!res.ok) return cache;
+    // Flag dipasang sesudah fetch berhasil: kegagalan transien
+    // di boot tidak boleh mematikan seed seumur sesi
+    // (bug hunt 2026-12-02).
+    seedLoadAttempted = true;
     const seed = (await res.json()) as {
       launches: Array<Record<string, unknown>>;
       scannedTo: string | number;
@@ -397,7 +429,7 @@ async function connectWallet(): Promise<void> {
     swapFormHandle?.refreshExecState();
     renderDiscover();
     if (state.view === "profile") void renderProfile();
-    if (state.detailCurve) renderDetail(state.detailCurve);
+    if (state.view === "detail" && state.detailCurve) renderDetail(state.detailCurve);
   } catch (err) {
     // A failed connect must never leave the user with only an error and no
     // way back: re-render the normal Connect button, then show the short
@@ -523,6 +555,10 @@ function renderWallet(): void {
 
 async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }): Promise<Hash> {
   if (!state.account) throw new Error("Connect a wallet first.");
+  // Chain dicek ulang saat kirim: user bisa pindah network di
+  // wallet sesudah connect — tx GIWA (termasuk yang bawa value)
+  // tidak boleh terkirim di chain lain (bug hunt 2026-12-02).
+  await ensureGiwaChain();
   const wallet = getWalletClient();
   const hash = await wallet.sendTransaction({
     account: state.account,
@@ -535,7 +571,14 @@ async function sendTx(tx: { to: Address; data?: Hex; value?: bigint }): Promise<
 }
 
 async function waitReceipt(hash: Hash) {
-  return getPublicClient().waitForTransactionReceipt({ hash });
+  const receipt = await getPublicClient().waitForTransactionReceipt({ hash });
+  // viem resolve juga untuk tx yang revert — tanpa cek status,
+  // pool buy/sell/wrap yang revert dilaporkan "confirmed"
+  // (bug hunt 2026-12-02).
+  if (receipt.status === "reverted") {
+    throw new Error("Transaction reverted on-chain.");
+  }
+  return receipt;
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,9 +1179,12 @@ async function seedChainHead(): Promise<void> {
  */
 async function loadDayStats(): Promise<void> {
   if (state.launches.length === 0) return;
-  if (Date.now() - state.dayStatsAt < DAY_STATS_TTL_MS && dayStatsCoveredCurves >= state.launches.length) return;
   if (dayStatsRunning) return;
   const enriched = state.launches.filter((l) => l.meta);
+  // TTL dibandingkan ke jumlah yang enriched, bukan semua
+  // launch: satu launch gagal enrich permanen membuat rescan
+  // 24 jam jalan tiap poll selamanya (bug hunt 2026-12-02).
+  if (Date.now() - state.dayStatsAt < DAY_STATS_TTL_MS && dayStatsCoveredCurves >= enriched.length) return;
   if (enriched.length === 0) return;
   const run = ++dayStatsRun;
   dayStatsRunning = true;
@@ -1169,9 +1215,20 @@ async function loadDayStats(): Promise<void> {
   finally { dayStatsRunning = false; }
 }
 
+let pollFlightLogRunning = false;
+
 /** Flight-log poll: catch launches created since the last refresh, then refresh 24h stats. */
 async function pollFlightLog(): Promise<void> {
-  if (state.view !== "discover") return;
+  if (state.view !== "discover" || pollFlightLogRunning) return;
+  pollFlightLogRunning = true;
+  try {
+    await pollFlightLogInner();
+  } finally {
+    pollFlightLogRunning = false;
+  }
+}
+
+async function pollFlightLogInner(): Promise<void> {
   try {
     const client = getPublicClient();
     const latest = await client.getBlockNumber();
@@ -1196,7 +1253,27 @@ async function pollFlightLog(): Promise<void> {
   } catch { /* best effort — the next poll retries */ }
 }
 
+let enrichRunning = false;
+let discoverRenderTimer: ReturnType<typeof setTimeout> | null = null;
+function renderDiscoverDebounced(): void {
+  if (discoverRenderTimer) return;
+  discoverRenderTimer = setTimeout(() => {
+    discoverRenderTimer = null;
+    renderDiscover();
+  }, 300);
+}
+
 async function enrichLaunches(): Promise<void> {
+  if (enrichRunning) return;
+  enrichRunning = true;
+  try {
+    await enrichLaunchesInner();
+  } finally {
+    enrichRunning = false;
+  }
+}
+
+async function enrichLaunchesInner(): Promise<void> {
   // Sequential, paced — the public RPC rate-limits bursts. While the user
   // is on a detail view the enrichment pauses, so the detail's own reads
   // (meta, curve state, chart scan) never queue behind this loop — that
@@ -1217,7 +1294,7 @@ async function enrichLaunches(): Promise<void> {
     } catch (err) {
       l.loadError = friendlyErrorMessage(err);
     }
-    renderDiscover();
+    renderDiscoverDebounced();
     refreshSwapLive();
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -1500,6 +1577,34 @@ type ChartValue = "price" | "mcap";
 let chartValue: ChartValue = "price";
 const chartCache = new Map<string, { at: number; data: ChartData }>();
 const chartInflight = new Map<string, Promise<ChartData>>();
+
+type HoldersData = { count: number; top: Array<{ address: string; balance: bigint }>; truncated: boolean; scannedTo: bigint };
+const holdersCache = new Map<string, { at: number; data: HoldersData }>();
+const holdersInflight = new Map<string, Promise<HoldersData>>();
+
+/** Holders scan dengan cache + dedupe seperti chart: scan
+ * 1,2M blok tidak boleh jalan ulang tiap renderDetail
+ * (bug hunt 2026-12-02). */
+function getHolders(l: EnrichedLaunch): Promise<HoldersData> {
+  const key = l.token.toLowerCase();
+  const cached = holdersCache.get(key);
+  if (cached && Date.now() - cached.at < CHART_CACHE_TTL_MS) return Promise.resolve(cached.data);
+  const running = holdersInflight.get(key);
+  if (running) return running;
+  const p = scanTokenTransfers(l.token, l.blockNumber)
+    .then((res) => {
+      const data: HoldersData = { ...computeHolders(res.transfers, l.curve), truncated: res.truncated, scannedTo: res.scannedTo };
+      holdersCache.set(key, { at: Date.now(), data });
+      holdersInflight.delete(key);
+      return data;
+    })
+    .catch((err: unknown) => {
+      holdersInflight.delete(key);
+      throw err;
+    });
+  holdersInflight.set(key, p);
+  return p;
+}
 
 /** Chart data for a launch, cached 120s. Shared by the chart panel and the Trades tab. */
 async function getDetailChartData(l: EnrichedLaunch): Promise<ChartData> {
@@ -1998,7 +2103,9 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
         balVal.textContent = `${fmtAmount(state.wethBalance, 18)} WETH`;
       } else {
         if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
-        if (tokenBalance === null) tokenBalance = await getTokenBalance(l.token, state.account);
+        // Selalu baca segar: cache selamanya menampilkan saldo
+        // sebelum trade sesudah sell berhasil (bug hunt 2026-12-02).
+        tokenBalance = await getTokenBalance(l.token, state.account);
         balVal.textContent = `${fmtAmount(tokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
     } catch { balVal.textContent = "Could not load balance."; }
@@ -2025,7 +2132,11 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
   }
   void refreshBalRow();
 
+  let quoteSeq = 0;
   async function updateQuote(): Promise<void> {
+    // Sequence guard (bug hunt 2026-12-02): respons quote lama
+    // tidak boleh menimpa quote untuk amount terbaru.
+    const seq = ++quoteSeq;
     lastPlan = null;
     hasQuote = false;
     execBtn.textContent = idleLabel(direction);
@@ -2044,6 +2155,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
       const amountIn = parseUnits(raw, decimals);
       lastAmountIn = amountIn;
       const q = await quoteCurve(l.curve!, amountIn, direction === "sell");
+      if (seq !== quoteSeq) return;
       const outDec = direction === "buy" ? l.meta!.decimals : 18;
       const outSym = direction === "buy" ? baseSymbol : quoteSymbol;
       const inSym = direction === "buy" ? quoteSymbol : baseSymbol;
@@ -2075,6 +2187,7 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
       hasQuote = true;
       execBtn.textContent = "Preview & execute";
     } catch (err) {
+      if (seq !== quoteSeq) return;
       if (opts.layout === "uniswap" && uniReceiveAmount) {
         uniReceiveAmount.textContent = "—";
         uniReceiveAmount.classList.add("uni-empty");
@@ -2083,7 +2196,11 @@ function curveSwapForm(l: EnrichedLaunch, opts: SwapFormOpts): SwapFormHandle {
     }
     refreshExecState();
   }
-  amountInput.oninput = () => void updateQuote();
+  let quoteTimer: ReturnType<typeof setTimeout> | null = null;
+  amountInput.oninput = () => {
+    if (quoteTimer) clearTimeout(quoteTimer);
+    quoteTimer = setTimeout(() => void updateQuote(), 250);
+  };
 
   execBtn.onclick = async () => {
     resultBox.innerHTML = "";
@@ -2396,7 +2513,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         balVal.textContent = `${fmtAmount(state.ethBalance, 18)} ETH`;
       } else {
         if (!state.account) { balVal.textContent = "Connect a wallet to see your balance."; return; }
-        if (poolTokenBalance === null) poolTokenBalance = await getTokenBalance(l.token, state.account);
+        poolTokenBalance = await getTokenBalance(l.token, state.account);
         balVal.textContent = `${fmtAmount(poolTokenBalance, l.meta!.decimals)} ${l.meta!.symbol}`;
       }
     } catch { balVal.textContent = "Could not load balance."; }
@@ -2424,7 +2541,12 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
   }
   void refreshPoolBalRow();
 
+  let quoteSeq = 0;
   async function updateQuote(): Promise<void> {
+    // Sequence guard (bug hunt 2026-12-02): quote basi tidak
+    // boleh menimpa lastMinOut/lastPartial untuk amount terbaru
+    // — eksekusi pool buy memakai lastMinOut ini langsung.
+    const seq = ++quoteSeq;
     lastPlan = null;
     lastPartial = null;
     hasQuote = false;
@@ -2446,11 +2568,14 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         const amountIn = parseUnits(raw, 18);
         lastAmountIn = amountIn;
         const st = await getPoolState(pool);
+        if (seq !== quoteSeq) return;
         const baseIsWeth = st.baseToken.toLowerCase() === WETH.toLowerCase();
         const outToken = baseIsWeth ? st.quoteToken : st.baseToken;
         const outMeta = await getTokenMeta(outToken);
+        if (seq !== quoteSeq) return;
         lastOutMeta = outMeta;
         const q = await quotePoolOrPartial(WETH, amountIn);
+        if (seq !== quoteSeq) return;
         lastPartial = q.partial;
         lastMinOut = minOut(q.amountOut, state.slippageBps);
         if (opts.quoteStyle === "swap") {
@@ -2479,6 +2604,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         const amountIn = parseUnits(raw, l.meta!.decimals);
         lastAmountIn = amountIn;
         const q = await quotePoolOrPartial(l.token, amountIn);
+        if (seq !== quoteSeq) return;
         lastPartial = q.partial;
         lastMinOut = minOut(q.amountOut, state.slippageBps);
         lastOutMeta = { symbol: "WETH", decimals: 18 };
@@ -2506,6 +2632,7 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
         execBtn.textContent = "Preview & execute";
       }
     } catch (err) {
+      if (seq !== quoteSeq) return;
       if (opts.layout === "uniswap" && uniReceiveAmount) {
         uniReceiveAmount.textContent = "—";
         uniReceiveAmount.classList.add("uni-empty");
@@ -2514,7 +2641,11 @@ function poolSwapForm(l: EnrichedLaunch, pool: Address, opts: SwapFormOpts): Swa
     }
     refreshExecState();
   }
-  amountInput.oninput = () => void updateQuote();
+  let quoteTimer: ReturnType<typeof setTimeout> | null = null;
+  amountInput.oninput = () => {
+    if (quoteTimer) clearTimeout(quoteTimer);
+    quoteTimer = setTimeout(() => void updateQuote(), 250);
+  };
 
   execBtn.onclick = async () => {
     resultBox.innerHTML = "";
@@ -3097,7 +3228,12 @@ function renderSwap(): void {
 // Placeholder height (px) for the loading skeleton on the detail view.
 const DETAIL_SKELETON_HEIGHT_PX = 160;
 
+let detailRun = 0;
+
 async function renderDetail(curve: string): Promise<void> {
+  // Run guard (bug hunt 2026-12-02): load token A yang lambat
+  // tidak boleh menimpa tampilan token B yang dibuka sesudahnya.
+  const run = ++detailRun;
   const view = $("#view-detail");
   view.innerHTML = "";
   const launch = state.launches.find((x) => x.curve.toLowerCase() === curve.toLowerCase());
@@ -3129,10 +3265,12 @@ async function renderDetail(curve: string): Promise<void> {
       launch.curveData = curveData;
       launch.price = priceFromSqrtPrice(launch.curveData.state.sqrtPrice, launch.meta.decimals, 18);
     } catch (err) {
+      if (run !== detailRun) return;
       loadingBox.remove();
       view.appendChild(el("div", "error", `Failed to load: ${friendlyErrorMessage(err)}`));
       return;
     }
+    if (run !== detailRun) return;
     loadingBox.remove();
   }
   const l = launch;
@@ -3142,9 +3280,8 @@ async function renderDetail(curve: string): Promise<void> {
 
   // Holders scan starts now, in parallel with the chart — both fill in
   // their panels when they land (stats header + Holders tab).
-  const holdersLoad: Promise<{ count: number; top: Array<{ address: string; balance: bigint }>; truncated: boolean; scannedTo: bigint } | { error: string }> =
-    scanTokenTransfers(l.token, l.blockNumber)
-      .then((res) => ({ ...computeHolders(res.transfers, l.curve), truncated: res.truncated, scannedTo: res.scannedTo }))
+  const holdersLoad: Promise<HoldersResult> =
+    getHolders(l)
       .catch((err: unknown) => ({ error: friendlyErrorMessage(err) }));
 
   // Stats header.
@@ -3281,6 +3418,8 @@ function detailTabs(
       body.appendChild(el("div", "muted", "Loading trades…"));
       try {
         const data = await getDetailChartData(l);
+        // Tab bisa sudah pindah selama await (bug hunt 2026-12-02).
+        if (active !== "trades") return;
         const trades = [...data.tradesList].sort((a, b) => Number(b.block - a.block) || b.logIndex - a.logIndex);
         body.innerHTML = "";
         if (trades.length === 0) {
@@ -3330,6 +3469,7 @@ function detailTabs(
         renderPage();
         body.appendChild(moreBtn);
       } catch (err) {
+        if (active !== "trades") return;
         body.innerHTML = "";
         showError(body, err);
       }
@@ -3339,6 +3479,7 @@ function detailTabs(
       body.innerHTML = "";
       body.appendChild(el("div", "muted", "Loading holders…"));
       const res = await holdersLoad;
+      if (active !== "holders") return;
       body.innerHTML = "";
       if ("error" in res) {
         showError(body, new Error(res.error));
@@ -4162,7 +4303,13 @@ async function handleCreate(): Promise<void> {
   if (!c) { resultBox.appendChild(el("div", "error", "Pick a config first.")); return; }
   const name = ($("#create-name") as HTMLInputElement).value.trim();
   const symbol = ($("#create-symbol") as HTMLInputElement).value.trim().toUpperCase();
-  const metadataURI = ($("#create-metadata") as HTMLInputElement).value.trim();
+  // Mode auto: compose ulang dari form saat launch. Field bisa
+  // berisi URI basi kalau compose terakhir kepanjangan —
+  // token tidak boleh terbit dengan metadata lama
+  // (bug hunt 2026-12-02).
+  const metadataURI = metadataUserSet
+    ? ($("#create-metadata") as HTMLInputElement).value.trim()
+    : composeMetadataURI();
   if (!name || !symbol) { resultBox.appendChild(el("div", "error", "Token name and symbol are required.")); return; }
   if (!/^[A-Z0-9]{1,10}$/.test(symbol)) { resultBox.appendChild(el("div", "error", "Symbol must be 1–10 letters/digits.")); return; }
   if (utf8Bytes(name) > CREATE_NAME_MAX_BYTES) { resultBox.appendChild(el("div", "error", `Token name must be at most ${CREATE_NAME_MAX_BYTES} bytes.`)); return; }
@@ -4170,6 +4317,13 @@ async function handleCreate(): Promise<void> {
   for (const [id, label] of [["create-link-web", "Website"], ["create-link-x", "X"], ["create-link-tg", "Telegram"]] as const) {
     const v = ($(`#${id}`) as HTMLInputElement).value.trim();
     if (v && !v.startsWith("https://")) { resultBox.appendChild(el("div", "error", `${label} link must start with https://.`)); return; }
+  }
+  // Cek saldo untuk pool creation fee di depan, bukan gagal
+  // membingungkan di wallet saat signing (bug hunt 2026-12-02).
+  if (state.ethBalance < c.config.poolCreationFee) {
+    resultBox.appendChild(el("div", "error",
+      `Not enough ETH for the pool creation fee (${fmtAmount(c.config.poolCreationFee, 18)} ETH needed, you have ${fmtAmount(state.ethBalance, 18)} ETH).`));
+    return;
   }
   try {
     const preview = buildCreateLaunchTx(name, symbol, metadataURI, c.config.tokenDecimals, c.configId, c.config.poolCreationFee);
@@ -4338,7 +4492,40 @@ function ensureBackgroundStarted(): void {
   void refreshLaunches();
 }
 
+/** Ikuti pergantian akun/chain di wallet: tanpa listener ini
+ * aplikasi terus bertransaksi sebagai akun lama sesudah user
+ * ganti akun di wallet (bug hunt 2026-12-02). */
+function setupWalletListeners(): void {
+  const eth = (window as unknown as {
+    ethereum?: { on?: (ev: string, fn: (arg: unknown) => void) => void };
+  }).ethereum;
+  if (!eth?.on) return;
+  eth.on("accountsChanged", (arg) => {
+    const accounts = Array.isArray(arg) ? (arg as string[]) : [];
+    const next = accounts[0] as Address | undefined;
+    if (!next || next.toLowerCase() === state.account?.toLowerCase()) return;
+    state.account = next;
+    state.holdings.clear();
+    state.holdingsFor = null;
+    void refreshBalances().then(() => {
+      renderWallet();
+      swapFormHandle?.refreshExecState();
+      renderDiscover();
+      if (state.view === "profile") void renderProfile();
+      if (state.view === "detail" && state.detailCurve) renderDetail(state.detailCurve);
+    });
+  });
+  eth.on("chainChanged", () => {
+    // sendTx sudah mengecek ulang chain saat kirim; di sini cukup
+    // segarkan saldo/tampilan.
+    if (state.account) {
+      void refreshBalances().then(() => renderWallet());
+    }
+  });
+}
+
 async function boot(): Promise<void> {
+  setupWalletListeners();
   // Uniswap-style background blobs (all pages — body.bg-blobs is set once
   // here and never toggled). Decorative layer, created once, never
   // intercepts clicks.
@@ -4548,7 +4735,10 @@ async function boot(): Promise<void> {
         launch = state.launches.find((x) => x.token.toLowerCase() === target!.toLowerCase() || x.curve.toLowerCase() === target!.toLowerCase());
       }
     }
-    state.swapCurve = launch ? launch.curve : null;
+    // #swap polos (tanpa target) mempertahankan pilihan user;
+    // hanya deep link bertarget yang mengganti token
+    // (bug hunt 2026-12-02).
+    if (launch) state.swapCurve = launch.curve;
     // A token deep link leaves the wrap pair, like picking a launch row —
     // otherwise a stale wrap state keeps showing the wrap form instead.
     if (launch) state.swapWrap = null;

@@ -65,7 +65,7 @@ export function isRateLimitError(err: unknown): boolean {
       return true;
     }
     for (const field of [e.message, e.details, e.shortMessage]) {
-      if (typeof field === "string" && (field.includes("over rate limit") || field.includes("429"))) {
+      if (typeof field === "string" && (field.includes("over rate limit") || /\b429\b/.test(field))) {
         hit = true;
         return true;
       }

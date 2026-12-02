@@ -93,10 +93,9 @@ export function buildChartSvg(
   const { left: padL, right: padR, top: padT, bottom: padB } = CHART_PADDING;
   const xs = points.map((p) => p.timeMs);
   const ys = points.map((p) => p.price);
-  let x0 = Math.min(...xs);
-  let x1 = Math.max(...xs);
-  let y0 = Math.min(...ys);
-  let y1 = Math.max(...ys);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const v of xs) { if (v < x0) x0 = v; if (v > x1) x1 = v; }
+  for (const v of ys) { if (v < y0) y0 = v; if (v > y1) y1 = v; }
   if (x1 === x0) x1 = x0 + 1;
   if (y1 === y0) {
     const d = Math.abs(y0) * 0.05 || 1;
@@ -219,8 +218,8 @@ export function buildCandles(trades: TradeEvent[], timeframe: CandleTimeframe): 
     candles.push({
       timeMs: bucket * bucketMs,
       open: prices[0],
-      high: Math.max(...prices),
-      low: Math.min(...prices),
+      high: prices.reduce((a, b) => (b > a ? b : a), -Infinity),
+      low: prices.reduce((a, b) => (b < a ? b : a), Infinity),
       close: prices[prices.length - 1],
       volumeWeth: Number(volumeRaw) / 1e18,
       trades: list.length,
@@ -257,12 +256,12 @@ export function buildCandleSvg(
   const priceBottom = height - padB - volH;
   const mk = (tag: string): Element => document.createElementNS(NS, tag);
   const xs = candles.map((c) => c.timeMs);
-  let x0 = Math.min(...xs);
-  let x1 = Math.max(...xs);
+  let x0 = Infinity, x1 = -Infinity;
+  for (const v of xs) { if (v < x0) x0 = v; if (v > x1) x1 = v; }
   if (x1 === x0) x1 = x0 + 1;
   const allPrices = candles.flatMap((c) => [c.high, c.low]);
-  let yMin = Math.min(...allPrices);
-  let yMax = Math.max(...allPrices);
+  let yMin = Infinity, yMax = -Infinity;
+  for (const v of allPrices) { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }
   if (yMax === yMin) {
     const d = Math.abs(yMax) * 0.05 || 1;
     yMin -= d;
@@ -313,7 +312,7 @@ export function buildCandleSvg(
   const bodyW = Math.max(2, Math.min(14, slot * 0.6));
   // Volume bars first, so candle bodies draw over them if they ever overlap.
   if (opts.volume) {
-    const maxVol = Math.max(...candles.map((c) => c.volumeWeth), 0);
+    const maxVol = candles.reduce((a, c) => (c.volumeWeth > a ? c.volumeWeth : a), 0);
     for (const c of candles) {
       if (maxVol <= 0) break;
       const barH = Math.max(1, (c.volumeWeth / maxVol) * (volH - 4));
